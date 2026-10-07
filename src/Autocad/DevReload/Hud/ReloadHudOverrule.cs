@@ -272,7 +272,8 @@ namespace DevReload.Hud
             // under it. So the HUD stands between the drawing and the camera, and
             // each primitive a little nearer than the one before, which keeps the
             // drawing order whether the view depth-tests or not. Measured on
-            // BricsCAD V26: the clip is at the camera exactly, and steps of a
+            // BricsCAD V26: the clip is at the camera (0.9999 of its distance
+            // drew, 1.005 did not), and steps of a
             // millionth of the camera distance still separate.
             private double Depth
             {
