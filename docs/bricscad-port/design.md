@@ -106,6 +106,11 @@ Background: `transients.md` on X: (the `DrawableIsAnEntity` bit).
 - The HUD needs a drawing area at least 220 px tall; a small window clips or hides it.
 - It logs "HUD registered but never drawn" when a cycle ends with zero frames; that is the
   symptom a missing entity bit causes.
+- Shaded visual styles (`transients.md` `<shaded-styles>`): every HUD primitive is opaque, and
+  `Frame.At` stacks each one nearer the camera than the last, all between the drawing and the
+  camera. A translucent panel made it a black box in "Modeling".
+- The verdict frame is held by a WinForms timer, not a loop: the main thread is free as soon
+  as the cycle ends, so the drafter can zoom while it shows.
 </hud>
 
 <oarx>

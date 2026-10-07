@@ -211,13 +211,16 @@ namespace DevReload.Hud
             // corners either. Taken through this viewport's own transform it stays
             // right under a rotated UCS, which VIEWCTR — UCS coordinates — would not.
             Point3d centre = vd.Viewport.WorldToEyeTransform * vd.Viewport.CameraTarget;
+            Point3d camera = vd.Viewport.WorldToEyeTransform * vd.Viewport.CameraLocation;
 
             var f = new Frame(
                 ux: 1.0 / density.X,
                 uy: 1.0 / density.Y,
                 vpW: screen.X,
                 vpH: screen.Y,
-                centre: new Point2d(centre.X, centre.Y));
+                centre: new Point2d(centre.X, centre.Y),
+                targetZ: centre.Z,
+                cameraZ: camera.Z);
 
             // No room for a legible HUD; drawing a squashed one is worse.
             if (f.VpW < 340.0 || f.VpH < 220.0) return;
@@ -226,6 +229,7 @@ namespace DevReload.Hud
             try
             {
                 Frames++;
+                _stacked = 0;
                 DrawPanel(vd, f);
             }
             finally
@@ -243,10 +247,14 @@ namespace DevReload.Hud
             private readonly double _ux;   // eye units per pixel, x
             private readonly double _uy;   // eye units per pixel, y
             private readonly Point2d _centre;
+            private readonly double _targetZ;  // eye depth of the view's centre
+            private readonly double _cameraZ;  // eye depth of the camera
 
-            public Frame(double ux, double uy, double vpW, double vpH, Point2d centre)
+            public Frame(double ux, double uy, double vpW, double vpH, Point2d centre,
+                double targetZ, double cameraZ)
             {
                 _ux = ux; _uy = uy; VpW = vpW; VpH = vpH; _centre = centre;
+                _targetZ = targetZ; _cameraZ = cameraZ;
             }
 
             /// <summary>Pixels from the drawing area's lower-left corner → eye
@@ -256,7 +264,26 @@ namespace DevReload.Hud
             public Point3d At(double px, double py) => new(
                 _centre.X + (px - VpW * 0.5) * _ux,
                 _centre.Y + (py - VpH * 0.5) * _uy,
-                0.0);
+                Depth);
+
+            // A shaded visual style (BricsCAD "Modeling") depth-tests the
+            // transient and clips at the camera. Drawn at the view's centre depth,
+            // the drawing showed through the panel and a fill lost to the fill
+            // under it. So the HUD stands between the drawing and the camera, and
+            // each primitive a little nearer than the one before, which keeps the
+            // drawing order whether the view depth-tests or not. Measured on
+            // BricsCAD V26: the clip is at the camera exactly, and steps of a
+            // millionth of the camera distance still separate.
+            private double Depth
+            {
+                get
+                {
+                    double reach = _cameraZ - _targetZ;
+                    if (!(reach > 0.0)) return _targetZ;
+                    int step = Math.Min(_stacked, MaxStacked);
+                    return _cameraZ - reach * (StackSpan - step * StackStep);
+                }
+            }
 
             /// <summary>A text height in pixels as the text style's size. Text is
             /// sized off the y density; on the square pixels every real display
@@ -267,21 +294,34 @@ namespace DevReload.Hud
             public double ToPixels(double units) => units / _ux;
         }
 
+        private static int _stacked;           // primitives drawn so far in this draw
+        private const double StackSpan = 0.1;  // the stack starts this share of the camera distance short of the camera,
+        private const double StackStep = 1e-4; // each primitive comes this share nearer,
+        private const int MaxStacked = 999;    // and the last stays one step short of the clip
+
         // ── Primitives ────────────────────────────────────────────────
         // Every one sets colour, transparency AND fill type, because the traits
         // are sticky: whatever the previous primitive left behind applies next.
+        //
+        // Every primitive is OPAQUE. Under a shaded visual style (BricsCAD
+        // "Modeling") one translucent fill spoils every primitive drawn after it
+        // in the same draw: later fills come out lit grey and lines and text are
+        // not drawn at all, so the HUD was a black box. Setting the transparency
+        // back to opaque does not undo it.
+        private static readonly Transparency Opaque = new(255);
 
-        private static void SetInk(ViewportDraw vd, Rgb c, byte alpha)
+        private static void SetInk(ViewportDraw vd, Rgb c)
         {
+            _stacked++;
             vd.SubEntityTraits.TrueColor = new EntityColor(c.R, c.G, c.B);
-            vd.SubEntityTraits.Transparency = new Transparency(alpha);
+            vd.SubEntityTraits.Transparency = Opaque;
         }
 
         private static void FillRect(ViewportDraw vd, in Frame f, double x, double y,
-            double w, double h, Rgb c, byte alpha)
+            double w, double h, Rgb c)
         {
             if (w <= 0.0 || h <= 0.0) return;
-            SetInk(vd, c, alpha);
+            SetInk(vd, c);
             vd.SubEntityTraits.FillType = FillType.FillAlways;
             using var pts = new Point3dCollection
             {
@@ -291,10 +331,10 @@ namespace DevReload.Hud
         }
 
         private static void StrokeRect(ViewportDraw vd, in Frame f, double x, double y,
-            double w, double h, Rgb c, byte alpha)
+            double w, double h, Rgb c)
         {
             if (w <= 0.0 || h <= 0.0) return;
-            SetInk(vd, c, alpha);
+            SetInk(vd, c);
             vd.SubEntityTraits.FillType = FillType.FillNever;
             using var pts = new Point3dCollection
             {
@@ -309,7 +349,7 @@ namespace DevReload.Hud
             string s, Rgb c, TextStyle style)
         {
             if (string.IsNullOrEmpty(s)) return;
-            SetInk(vd, c, 255);
+            SetInk(vd, c);
             vd.SubEntityTraits.FillType = FillType.FillNever;
             // raw: build output is full of % and \, and none of it is a
             // formatting code here.
@@ -368,11 +408,11 @@ namespace DevReload.Hud
 
             // Body: a shadow, the panel, a hairline of the running colour along
             // the top edge, and an outline.
-            FillRect(vd, f, x0 + 4.0 * s, y0 - 4.0 * s, panelW, panelH, Shadow, 110);
-            FillRect(vd, f, x0, y0, panelW, panelH, Panel, 236);
+            FillRect(vd, f, x0 + 4.0 * s, y0 - 4.0 * s, panelW, panelH, Shadow);
+            FillRect(vd, f, x0, y0, panelW, panelH, Panel);
             Rgb rule = Finished ? (Ok ? OkColor : Fail) : Accent;
-            FillRect(vd, f, x0, y0 + panelH - 2.0 * s, panelW, 2.0 * s, rule, 255);
-            StrokeRect(vd, f, x0, y0, panelW, panelH, Edge, 255);
+            FillRect(vd, f, x0, y0 + panelH - 2.0 * s, panelW, 2.0 * s, rule);
+            StrokeRect(vd, f, x0, y0, panelW, panelH, Edge);
 
             // Header: the cycle's title, the step (or the verdict), and the clock.
             double y = y0 + panelH - pad - titlePx;
@@ -435,7 +475,7 @@ namespace DevReload.Hud
                 {
                     double w = f.ToPixels(TextWidthUnits(textStyle, line));
                     FillRect(vd, f, x0 + pad + w + 4.0 * s, baseline - 1.0 * s,
-                        charW * 0.8, textPx, Accent, 255);
+                        charW * 0.8, textPx, Accent);
                 }
             }
         }
@@ -469,8 +509,8 @@ namespace DevReload.Hud
                     ink = Ink;
                 }
 
-                FillRect(vd, f, cx, y, w, chipH, fill, 255);
-                if (!done && !running) StrokeRect(vd, f, cx, y, w, chipH, Edge, 255);
+                FillRect(vd, f, cx, y, w, chipH, fill);
+                if (!done && !running) StrokeRect(vd, f, cx, y, w, chipH, Edge);
                 DrawText(vd, f, cx + padX, y + 4.5 * s, label, ink, style);
                 cx += w + gap;
             }
@@ -479,13 +519,13 @@ namespace DevReload.Hud
         private void DrawBar(ViewportDraw vd, in Frame f, double x, double y,
             double w, double h, double s)
         {
-            FillRect(vd, f, x, y, w, h, Track, 255);
+            FillRect(vd, f, x, y, w, h, Track);
 
             if (Finished)
             {
                 // No comet on the closing frame: a solid verdict-coloured bar.
                 FillRect(vd, f, x + s, y + s, w - 2.0 * s, h - 2.0 * s,
-                    Ok ? OkColor : Fail, 255);
+                    Ok ? OkColor : Fail);
                 return;
             }
 
@@ -506,7 +546,7 @@ namespace DevReload.Hud
                 if (t < 0.04) continue;
                 Rgb hot = LerpRgb(Accent, AccentHot, Clamp((t - 0.7) / 0.3, 0.0, 1.0));
                 FillRect(vd, f, x + i * cellW + 0.5 * s, y + s,
-                    cellW - 1.0 * s, h - 2.0 * s, LerpRgb(Track, hot, t), 255);
+                    cellW - 1.0 * s, h - 2.0 * s, LerpRgb(Track, hot, t));
             }
         }
 

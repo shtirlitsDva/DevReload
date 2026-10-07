@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Runtime.InteropServices;
+using DevReload.Diagnostics;
 
 #if BRICSCAD
 using Bricscad.ApplicationServices;
@@ -19,8 +20,9 @@ namespace DevReload.Hud
 {
     /// <summary>
     /// Drives <see cref="ReloadHudOverrule"/> as an <see cref="IReloadProgress"/> sink:
-    /// adds the transient at Begin, repaints on every step and line, and holds a
-    /// closing verdict frame before erasing it.
+    /// adds the transient at Begin, repaints on every step and line, and leaves a
+    /// closing verdict frame up for a moment, with the main thread free, before
+    /// erasing it.
     /// </summary>
     /// <remarks>
     /// Single-instance and single-threaded by construction. A reload cycle is not
@@ -69,6 +71,7 @@ namespace DevReload.Hud
 
         public void Begin(string title, ReloadCycle cycle)
         {
+            CancelHold();
             Hud.Reset(title, cycle);
             _suspended = false;
             if (_shown) { Tick(); return; }
@@ -159,15 +162,31 @@ namespace DevReload.Hud
             Hud.Finished = true;
             Hud.Ok = ok;
             Hud.Verdict = verdict;
+            Tick();
 
-            long until = Environment.TickCount64 + HoldMs;
-            while (Environment.TickCount64 < until)
+            // The verdict stays up for HoldMs WITHOUT holding the main thread: the
+            // cycle is over, so the drafter pans and zooms while it shows (a held
+            // loop swallowed the wheel for three seconds). The timer fires on the
+            // main thread's message loop; a new cycle's Begin cancels it.
+            CancelHold();
+            _hold = new System.Windows.Forms.Timer { Interval = HoldMs };
+            _hold.Tick += (_, _) =>
             {
-                PumpPaint();
-                Tick();
-                System.Threading.Thread.Sleep(FrameMs);
-            }
-            Hide();
+                CancelHold();
+                try { Hide(); }
+                catch (System.Exception ex) { DevReloadDiagnostics.Report("ReloadHud hold", ex); }
+            };
+            _hold.Start();
+        }
+
+        /// <summary>The verdict frame's pending erase (Finish), if one is waiting.</summary>
+        private static System.Windows.Forms.Timer? _hold;
+
+        private static void CancelHold()
+        {
+            _hold?.Stop();
+            _hold?.Dispose();
+            _hold = null;
         }
 
         /// <summary>Advance the animation to the current clock and repaint. Cheap;
