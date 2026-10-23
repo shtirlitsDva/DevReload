@@ -8,7 +8,7 @@ namespace DevReload.Oarx.Tests;
 /// and the command line alone.</summary>
 public class ConsoleProcessTests
 {
-    private const string Bricscad = @"C:\Program Files\Bricsys\BricsCAD V26 en_US\bricscad.exe";
+    private const string Bricscad = @"C:\Program Files\Bricsys\BricsCAD V27 en_US\bricscad.exe";
     private const string Acad = @"C:\Program Files\Autodesk\AutoCAD 2025\acad.exe";
     private const string CoreConsole = @"C:\Program Files\Autodesk\AutoCAD 2025\accoreconsole.exe";
 

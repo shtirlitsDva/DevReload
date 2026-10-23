@@ -3,6 +3,6 @@
 <Project>
   <PropertyGroup>
     <AutoCADPath>C:\Program Files\Autodesk\AutoCAD 2025</AutoCADPath>
-    <BricsCADPath>C:\Program Files\Bricsys\BricsCAD V26 en_US</BricsCADPath>
+    <BricsCADPath>C:\Program Files\Bricsys\BricsCAD V27 en_US</BricsCADPath>
   </PropertyGroup>
 </Project>

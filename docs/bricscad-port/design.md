@@ -1,9 +1,10 @@
 <bricscad-port>
 
 <summary>
-DevReload on BricsCAD V26 (.NET 8). The .NET plugin loop (register, LOAD / DEV / UNLOAD,
-DEVRELOAD palette), the in-process MCP tools and the out-of-process `acad_*` process tools work,
-checked live in BricsCAD V26.2.08. ACD-MCP runs in BricsCAD too (its own BricsCAD head), and
+DevReload on BricsCAD V27 (.NET 8; V27 only since 2026-10-23, V26 retired). The .NET plugin
+loop (register, LOAD / DEV / UNLOAD, DEVRELOAD palette), the in-process MCP tools and the
+out-of-process `acad_*` process tools work, checked live in BricsCAD V26.2.08 and V27.1.05
+(see `<v27>`). ACD-MCP runs in BricsCAD too (its own BricsCAD head), and
 DevReload loads it on dev machines like any other plugin.
 
 This file holds only what is specific to DevReload. General BricsCAD porting knowledge (API
@@ -21,7 +22,7 @@ Add general findings there, not here.
   the SAME sources as `src/Autocad/DevReload` (linked `Compile`/`Page` items) with
   `DefineConstants=BRICSCAD`, referencing `BrxMgd.dll` + `TD_Mgd.dll` (`Private=False`).
 - Host differences live in `#if BRICSCAD` blocks inside those sources. Never fork a file.
-- `BricsCADPath` in `Directory.Build.props` (default `C:\Program Files\Bricsys\BricsCAD V26 en_US`);
+- `BricsCADPath` in `Directory.Build.props` (default `C:\Program Files\Bricsys\BricsCAD V27 en_US`);
   you can override it the same ways as `AutoCADPath`.
 - Output: `BcadDevReload.dll`. A Release build also writes `Deploy\BcadDevReload.bundle`.
 </structure>
@@ -79,9 +80,35 @@ built against one host's API.
 
 <autoload>
 Install `Deploy\BcadDevReload.bundle` in `%APPDATA%\Bricsys\ApplicationPlugins` as
-`DevReload.bundle` (`SeriesMin="26" SeriesMax="26"`; why: `bricscad-porting.md` `<autoload>`
+`DevReload.bundle` (`SeriesMin="27" SeriesMax="27"`; why: `bricscad-porting.md` `<autoload>`
 on X:).
 </autoload>
+
+<v27>
+MEASURED live, 2026-10-23, DevReload 2.10.0 in V27.1.05 (pid 15536): the Series 27 bundle
+autoloads, `devreload.log` says "Host assembly scan suppressed for DevReload ALCs", and a
+registered plugin (ACD-MCP's `Bcad.Mcp`) loads at startup and dev-reloads twice in the same
+process, built clean each time. The OARX lane works too: `oarx_reload NdhPipeline` rebuilt
+the group against BRX 27.1.05 and loaded both modules (they import `brx27.dll`; their classes
+register).
+
+READ from V27.1.05's BrxMgd against V26.2.08's (decompiled 2026-10-23):
+- `AssemblyLoader.OnLoad` is unchanged and still subscribed to `AppDomain.AssemblyLoad`, so
+  `BricsCadScanSuppressor` finds its hook, and the subscription is in place when the bundle
+  loads DevReload (measured above).
+- V27's "switch to the plugin's load context" is `EnterContextualReflection` on the plugin's
+  non-default context, around `[CommandMethod]` commands BricsCAD registered itself, LISP
+  functions, and `Initialize` called by its scan. `Utils.AddCommand` (how DevReload registers a
+  plugin's commands) is unchanged and gets no switch, so DevReload-hosted plugins behave as on V26.
+- `AppDomain.AssemblyResolve` (BricsCAD's last-resort handler) now matches a loaded assembly by
+  simple name, in any context; V26 matched the full name. If an `IsolatedPluginContext` ever falls
+  through to it, it can hand a new generation the old generation's copy and pin it. Prove a reload
+  with two reloads in a fresh process, as always.
+- BrxMgd's runtimeconfig now names `Microsoft.WindowsDesktop.App`; V26 loaded WindowsBase and the
+  WPF native DLLs by hand.
+- Every BrxMgd/TD_Mgd member DevReload 2.9.1 references exists in V27; the head builds clean
+  against V27's reference assemblies.
+</v27>
 
 <process-tools>
 `Acad.Process` discovers BricsCAD from the registry (see `bricscad-porting.md` `<discovery>` on

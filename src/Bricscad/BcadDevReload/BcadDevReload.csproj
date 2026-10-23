@@ -63,7 +63,7 @@
 	<Import Project="..\..\Shared\DevReload.Diagnostics\DevReload.Diagnostics.projitems" Label="Shared" />
 
 	<!-- Release: emit <repo>\Deploy\BcadDevReload.bundle; install it as
-	     %APPDATA%\Bricsys\ApplicationPlugins\DevReload.bundle (BricsCAD V26
+	     %APPDATA%\Bricsys\ApplicationPlugins\DevReload.bundle (BricsCAD V27
 	     APPAUTOLOADER). BrxMgd/TD_Mgd are Private=False, so never in TargetDir. -->
 	<Target Name="CreateBundle" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
 		<MakeDir Directories="$(BundleContentsDir)" />
