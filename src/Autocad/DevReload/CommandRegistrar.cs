@@ -23,7 +23,31 @@ namespace DevReload
         private readonly List<RegisteredCommand> _commands = new();
 
         private record RegisteredCommand(
-            string Group, string GlobalName, CommandCallback Callback);
+            string Group, string GlobalName, CommandCallback Callback, CommandInvoker Invoker);
+
+        // What the CAD program calls for one command. After RemoveCommand,
+        // BricsCAD keeps a removed callback alive for good, so the callback's
+        // target is this DevReload object and not a closure over the plugin's
+        // method: Release swaps the plugin's code for a no-op, and the callback
+        // BricsCAD keeps then holds nothing of the plugin's. A closure held the
+        // plugin's MethodInfo, and with it the whole collectible context: every
+        // reload left the old one loaded (NUTH on BricsCAD V27, FHT, 2026-10-28).
+        // NSLOAD's CommandRegistrar does the same.
+        private sealed class CommandInvoker
+        {
+            private static readonly Action Released = () => { };
+            private Action _invoke;
+
+            public CommandInvoker(Action invoke) => _invoke = invoke;
+
+            public void Run()
+            {
+                try { _invoke(); }
+                catch (System.Exception ex) { ReportException(ex); }
+            }
+
+            public void Release() => _invoke = Released;
+        }
 
         public int CommandCount => _commands.Count;
 
@@ -55,33 +79,27 @@ namespace DevReload
                         string localName = attr.LocalizedNameId ?? globalName;
                         CommandFlags flags = attr.Flags;
 
-                        CommandCallback callback;
+                        Action invoke;
                         if (method.IsStatic)
                         {
                             var m = method;
-                            callback = () =>
-                            {
-                                try { m.Invoke(null, null); }
-                                catch (System.Exception ex) { ReportException(ex); }
-                            };
+                            invoke = () => m.Invoke(null, null);
                         }
                         else
                         {
                             var t = type;
                             var m = method;
-                            callback = () =>
+                            invoke = () =>
                             {
-                                try
-                                {
-                                    var instance = Activator.CreateInstance(t);
-                                    m.Invoke(instance, null);
-                                }
-                                catch (System.Exception ex) { ReportException(ex); }
+                                var instance = Activator.CreateInstance(t);
+                                m.Invoke(instance, null);
                             };
                         }
 
+                        var invoker = new CommandInvoker(invoke);
+                        CommandCallback callback = invoker.Run;
                         Utils.AddCommand(group, globalName, localName, flags, callback);
-                        _commands.Add(new RegisteredCommand(group, globalName, callback));
+                        _commands.Add(new RegisteredCommand(group, globalName, callback, invoker));
                     }
                 }
             }
@@ -122,12 +140,17 @@ namespace DevReload
             // Collect-then-aggregate. Every command must be attempted even if one
             // RemoveCommand throws: a command left registered holds a delegate into
             // the collectible ALC, which is exactly what stops it being collected.
-            // The list is cleared regardless, for the same reason.
+            // The list is cleared regardless, for the same reason. Each invoker is
+            // released whether or not its RemoveCommand threw: the callback the CAD
+            // program keeps must not hold the plugin's code either way.
             var failures = new List<System.Exception>();
             foreach (var cmd in _commands)
+            {
                 DevReloadDiagnostics.Step(failures,
                     $"RemoveCommand({cmd.Group}.{cmd.GlobalName})",
                     () => Utils.RemoveCommand(cmd.Group, cmd.GlobalName));
+                cmd.Invoker.Release();
+            }
             _commands.Clear();
             DevReloadDiagnostics.ThrowIfAny("CommandRegistrar.UnregisterAll", failures);
         }
