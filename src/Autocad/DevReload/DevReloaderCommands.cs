@@ -138,6 +138,7 @@ namespace DevReload
             try
             {
                 _dispatcher = new AcadMainThreadDispatcher();
+                CadMainThread.Initialize(_dispatcher);
                 int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
                 var host = AcadRpcHost.Initialize(new AcadRpcHostOptions(
                     PipeName: $"acad-rpc-{pid}",
@@ -253,6 +254,8 @@ namespace DevReload
             // failed teardown is a real defect and should not be invisible.
             var failures = new System.Collections.Generic.List<System.Exception>();
 
+            DevReloadDiagnostics.Step(failures, "CadMainThread.Shutdown",
+                () => CadMainThread.Shutdown());
             DevReloadDiagnostics.Step(failures, "AcadRpcHost.Shutdown",
                 () => AcadRpcHost.Current.ShutdownAsync().GetAwaiter().GetResult());
             DevReloadDiagnostics.Step(failures, "AcadMainThreadDispatcher.Dispose",

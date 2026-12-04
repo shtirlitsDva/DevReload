@@ -16,20 +16,22 @@
     <DockPanel>
         <!-- ── Bottom toolbar ────────────────────────────────── -->
         <Border DockPanel.Dock="Bottom" Style="{StaticResource ToolbarBar}">
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <WrapPanel HorizontalAlignment="Right" Margin="0,0,-8,-4">
                 <Button Style="{StaticResource AccentBtn}"
                         Content="+ Add OARX Group"
                         Command="{Binding ShowAddOarxCommand}"
-                        Margin="0,0,8,0"/>
+                        Margin="0,0,8,4"/>
                 <Button Style="{StaticResource SurfaceBtn}"
                         Content="Reload Config"
                         Command="{Binding ReloadConfigCommand}"
+                        Margin="0,0,8,4"
                         ToolTip="Re-read plugins.json and resync both registries"/>
-            </StackPanel>
+            </WrapPanel>
         </Border>
 
         <!-- ── Main content ──────────────────────────────────── -->
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
             <Grid>
                 <!-- Empty state -->
                 <StackPanel Style="{StaticResource OarxEmptyStatePanel}"
@@ -54,103 +56,152 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate DataType="{x:Type vm:OarxPluginItemViewModel}">
                             <Border Style="{StaticResource PluginCard}" Margin="0,0,0,6">
-                                <Grid>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
+                                <StackPanel>
+                                    <!-- Row 0: Status dot / non-blocking spinner + Always-visible Group Title + Edit/Remove -->
+                                    <Grid Margin="0,0,0,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
 
-                                    <!-- Row 0: Name + status + worktree + remove -->
-                                    <DockPanel Grid.Row="0" Margin="0,0,0,4">
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource IconDangerBtn}"
-                                                Content="X"
-                                                Command="{Binding DataContext.RemoveOarxPluginCommand,
-                                                    RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Name}"
-                                                ToolTip="Unload and remove this OARX group"/>
+                                        <Grid Grid.Column="0"
+                                              Width="16" Height="16"
+                                              Margin="0,1,6,0"
+                                              VerticalAlignment="Top"
+                                              Background="Transparent"
+                                              ToolTip="{Binding ActivityToolTip}"
+                                              ToolTipService.InitialShowDelay="120"
+                                              ToolTipService.ShowDuration="30000">
+                                            <Ellipse Style="{StaticResource ActivityStatusDot}"
+                                                     Width="10" Height="10"
+                                                     HorizontalAlignment="Center"
+                                                     VerticalAlignment="Center"/>
+                                            <Control Style="{StaticResource ActivitySpinner}"
+                                                     Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}"/>
+                                        </Grid>
 
-                                        <Button DockPanel.Dock="Right"
-                                                Style="{StaticResource RowSurfaceBtn}"
-                                                Content="✎"
-                                                Margin="0,0,4,0"
-                                                Command="{Binding DataContext.ShowEditOarxCommand,
-                                                    RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Name}"
-                                                ToolTip="Edit this group and its profiles — which worktree folders it builds from, and what it builds there"/>
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding Name}"
+                                                   Style="{StaticResource PluginName}"
+                                                   TextWrapping="Wrap"
+                                                   VerticalAlignment="Center"
+                                                   ToolTip="{Binding ActivityToolTip}"
+                                                   ToolTipService.InitialShowDelay="200"
+                                                   ToolTipService.ShowDuration="30000"/>
 
-                                        <!-- Profile picker: what (and from which worktree
-                                             folder) the group builds and loads. -->
-                                        <ComboBox DockPanel.Dock="Right"
-                                                  Style="{StaticResource DarkComboBox}"
-                                                  ItemsSource="{Binding Profiles}"
-                                                  SelectedItem="{Binding SelectedProfile}"
-                                                  DropDownOpened="WorktreeComboBox_DropDownOpened"
-                                                  Margin="8,0,4,0"
-                                                  MinWidth="80"
-                                                  VerticalAlignment="Center"
-                                                  ToolTip="Profile to build and load from (set up profiles with ✎)">
-                                            <ComboBox.ItemContainerStyle>
-                                                <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
-                                                    <Setter Property="ToolTip" Value="{Binding WorktreePath}"/>
-                                                </Style>
-                                            </ComboBox.ItemContainerStyle>
-                                        </ComboBox>
-
-                                        <Ellipse DockPanel.Dock="Left"
-                                                 Style="{StaticResource StatusDot}"
-                                                 Width="10" Height="10"
-                                                 Margin="0,0,8,0"
-                                                 VerticalAlignment="Center"/>
-
-                                        <StackPanel Orientation="Horizontal"
-                                                    VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Name}"
-                                                       Style="{StaticResource PluginName}"/>
-                                            <TextBlock Style="{StaticResource Caption}"
-                                                       Margin="8,0,0,0"
-                                                       VerticalAlignment="Center">
-                                                <Run Text="["/><Run Text="{Binding CommandPrefix, Mode=OneWay}"/><Run Text="]"/>
-                                            </TextBlock>
-                                            <TextBlock Text="{Binding Status}"
-                                                       Style="{StaticResource Caption}"
-                                                       Margin="8,0,0,0"
-                                                       VerticalAlignment="Center"/>
-                                            <Border Background="Transparent"
-                                                    Margin="8,0,0,0"
-                                                    VerticalAlignment="Center"
-                                                    ToolTip="{Binding CompanionsToolTip}"
-                                                    Visibility="{Binding HasCompanions, Converter={StaticResource BoolToVis}}">
-                                                <TextBlock Text="{Binding CompanionsSummary}"
-                                                           Style="{StaticResource Caption}"/>
-                                            </Border>
+                                        <StackPanel Grid.Column="2"
+                                                    Orientation="Horizontal"
+                                                    VerticalAlignment="Top"
+                                                    Margin="6,0,0,0">
+                                            <Button Style="{StaticResource RowSurfaceBtn}"
+                                                    Content="✎"
+                                                    Margin="0,0,4,0"
+                                                    IsEnabled="{Binding IsNotBusy}"
+                                                    Command="{Binding DataContext.ShowEditOarxCommand,
+                                                        RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                    CommandParameter="{Binding Name}"
+                                                    ToolTip="Edit this group and its profiles — which worktree folders it builds from, and what it builds there"/>
+                                            <Button Style="{StaticResource IconDangerBtn}"
+                                                    Content="X"
+                                                    IsEnabled="{Binding IsNotBusy}"
+                                                    Command="{Binding DataContext.RemoveOarxPluginCommand,
+                                                        RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                    CommandParameter="{Binding Name}"
+                                                    ToolTip="Unload and remove this OARX group"/>
                                         </StackPanel>
-                                    </DockPanel>
+                                    </Grid>
 
-                                    <!-- Row 1: the modules, in load order -->
-                                    <TextBlock Grid.Row="1"
-                                               Text="{Binding Modules}"
+                                    <!-- Row 1: Prefix + live status / build phase + companions chip (wraps gracefully) -->
+                                    <WrapPanel Margin="22,0,0,5"
+                                               Background="Transparent"
+                                               ToolTip="{Binding ActivityToolTip}"
+                                               ToolTipService.InitialShowDelay="120"
+                                               ToolTipService.ShowDuration="30000">
+                                        <TextBlock Style="{StaticResource Caption}"
+                                                   Margin="0,0,8,0">
+                                            <Run Text="["/><Run Text="{Binding CommandPrefix, Mode=OneWay}"/><Run Text="]"/>
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding DisplayStatus}"
+                                                   Style="{StaticResource ActivityStatusText}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,0,8,0"/>
+                                        <Border Background="Transparent"
+                                                ToolTip="{Binding CompanionsToolTip}"
+                                                Visibility="{Binding HasCompanions, Converter={StaticResource BoolToVis}}">
+                                            <TextBlock Text="{Binding CompanionsSummary}"
+                                                       Style="{StaticResource Caption}"/>
+                                        </Border>
+                                    </WrapPanel>
+
+                                    <!-- Row 2: Profile picker on its own full-width row so it never covers the title -->
+                                    <ComboBox Style="{StaticResource DarkComboBox}"
+                                              ItemsSource="{Binding Profiles}"
+                                              SelectedItem="{Binding SelectedProfile}"
+                                              DropDownOpened="WorktreeComboBox_DropDownOpened"
+                                              IsEnabled="{Binding IsNotBusy}"
+                                              HorizontalAlignment="Stretch"
+                                              Margin="0,0,0,4"
+                                              ToolTip="Profile to build and load from (set up profiles with ✎)">
+                                        <ComboBox.ItemContainerStyle>
+                                            <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                                                <Setter Property="ToolTip" Value="{Binding WorktreePath}"/>
+                                            </Style>
+                                        </ComboBox.ItemContainerStyle>
+                                    </ComboBox>
+
+                                    <!-- Row 3: Modules in load order -->
+                                    <TextBlock Text="{Binding Modules}"
                                                Style="{StaticResource Caption}"
                                                TextTrimming="CharacterEllipsis"
-                                               Margin="18,0,0,6"
-                                               ToolTip="Load order — unload runs in reverse"/>
+                                               Margin="0,0,0,6"
+                                               ToolTip="{Binding Modules}"/>
 
-                                    <!-- Row 2: Actions -->
-                                    <DockPanel Grid.Row="2">
-                                        <CheckBox DockPanel.Dock="Right"
-                                                  Style="{StaticResource SmallCheckBox}"
-                                                  Content="Auto-load"
-                                                  IsChecked="{Binding LoadOnStartup}"
-                                                  VerticalAlignment="Center"
-                                                  Margin="8,0,0,0"/>
+                                    <!-- Ready-to-load callout: appears when a sidelined background build finishes -->
+                                    <Border Background="{StaticResource SharedConfigBrush}"
+                                            BorderBrush="{StaticResource SuccessBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="7,5"
+                                            Margin="0,0,0,6"
+                                            ToolTip="{Binding ReadyBuildToolTip}"
+                                            Visibility="{Binding HasReadyBuild, Converter={StaticResource BoolToVis}}">
+                                        <WrapPanel Margin="0,0,-4,-4">
+                                            <TextBlock Text="{Binding ReadyBuildText}"
+                                                       Foreground="{StaticResource FgBrush}"
+                                                       FontSize="11"
+                                                       FontWeight="SemiBold"
+                                                       TextWrapping="Wrap"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,6,4"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,4,4">
+                                                <Button Style="{StaticResource AccentBtn}"
+                                                        Background="{StaticResource SuccessBrush}"
+                                                        FontSize="11"
+                                                        Padding="8,3"
+                                                        Content="Apply &amp; Load"
+                                                        Command="{Binding ApplyReadyBuildCommand}"
+                                                        IsEnabled="{Binding IsNotBusy}"
+                                                        Margin="0,0,4,0"
+                                                        ToolTip="Save your drawing first, then click to close drawings, unload old modules, load the new build, and reopen"/>
+                                                <Button Style="{StaticResource RowSurfaceBtn}"
+                                                        Padding="6,2"
+                                                        Content="×"
+                                                        Command="{Binding DismissReadyBuildCommand}"
+                                                        IsEnabled="{Binding IsNotBusy}"
+                                                        ToolTip="Dismiss ready-to-load notice"/>
+                                            </StackPanel>
+                                        </WrapPanel>
+                                    </Border>
 
-                                        <StackPanel Orientation="Horizontal">
+                                    <!-- Row 4: Fluent wrapping actions + Auto-load (expands card height cleanly) -->
+                                    <WrapPanel Margin="0,0,-4,-4">
+                                        <Grid Margin="0,0,4,4">
                                             <ToggleButton x:Name="OarxConfigDrop"
                                                           Style="{StaticResource BuildConfigDropToggle}"
                                                           Content="{Binding SelectedConfiguration}"
                                                           IsChecked="{Binding IsConfigPickerOpen, Mode=TwoWay}"
-                                                          Margin="0,0,4,0"
+                                                          IsEnabled="{Binding IsNotBusy}"
                                                           ToolTip="Build configuration (click to choose from the project's Configuration|x64 pairs)"/>
                                             <Popup PlacementTarget="{Binding ElementName=OarxConfigDrop}"
                                                    Placement="Bottom" StaysOpen="False"
@@ -173,48 +224,55 @@
                                                     </ItemsControl>
                                                 </Border>
                                             </Popup>
+                                        </Grid>
 
-                                            <!-- Reload = unload → verify writable → build → load.
-                                                 The flyout carries the two halves on their own:
-                                                 load what is already built, or build without loading. -->
-                                            <Border Style="{StaticResource SplitBar}" Margin="0,0,4,0">
-                                                <StackPanel Orientation="Horizontal">
-                                                    <Button Style="{StaticResource SplitMainBtn}"
-                                                            Content="Reload"
-                                                            Command="{Binding ReloadCommand}"
-                                                            ToolTip="Unload, rebuild and load the whole group"/>
-                                                    <ToggleButton x:Name="OarxReloadFlyout"
-                                                                  Style="{StaticResource SplitArrowToggle}"
-                                                                  Content="▾"
-                                                                  IsChecked="{Binding IsBuildMenuOpen, Mode=TwoWay}"
-                                                                  ToolTip="More build actions"/>
-                                                    <Popup PlacementTarget="{Binding ElementName=OarxReloadFlyout}"
-                                                           Placement="Bottom" StaysOpen="False"
-                                                           AllowsTransparency="True"
-                                                           IsOpen="{Binding IsBuildMenuOpen, Mode=TwoWay}">
-                                                        <Border Style="{StaticResource FlyoutPanel}" Margin="0,2,0,0">
-                                                            <StackPanel>
-                                                                <Button Style="{StaticResource RowSurfaceBtn}"
-                                                                        Content="Load (no build)"
-                                                                        Command="{Binding LoadCommand}"
-                                                                        ToolTip="Load the modules as they currently sit on disk"/>
-                                                                <Button Style="{StaticResource RowSurfaceBtn}"
-                                                                        Content="Build only"
-                                                                        Command="{Binding BuildOnlyCommand}"
-                                                                        ToolTip="Build without loading — only possible while the group is unloaded, because a mapped module locks its file"/>
-                                                            </StackPanel>
-                                                        </Border>
-                                                    </Popup>
-                                                </StackPanel>
-                                            </Border>
+                                        <!-- Primary action: Build off-thread (when loaded) or Reload (when unloaded) -->
+                                        <Border Style="{StaticResource SplitBar}" Margin="0,0,4,4">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button Style="{StaticResource SplitMainBtn}"
+                                                        Content="{Binding PrimaryActionLabel}"
+                                                        Command="{Binding ReloadCommand}"
+                                                        IsEnabled="{Binding IsNotBusy}"
+                                                        ToolTip="{Binding PrimaryActionToolTip}"/>
+                                                <ToggleButton x:Name="OarxReloadFlyout"
+                                                              Style="{StaticResource SplitArrowToggle}"
+                                                              Content="▾"
+                                                              IsChecked="{Binding IsBuildMenuOpen, Mode=TwoWay}"
+                                                              IsEnabled="{Binding IsNotBusy}"
+                                                              ToolTip="More build actions"/>
+                                                <Popup PlacementTarget="{Binding ElementName=OarxReloadFlyout}"
+                                                       Placement="Bottom" StaysOpen="False"
+                                                       AllowsTransparency="True"
+                                                       IsOpen="{Binding IsBuildMenuOpen, Mode=TwoWay}">
+                                                    <Border Style="{StaticResource FlyoutPanel}" Margin="0,2,0,0">
+                                                        <StackPanel>
+                                                            <Button Style="{StaticResource RowSurfaceBtn}"
+                                                                    Content="Load (no build)"
+                                                                    Command="{Binding LoadCommand}"
+                                                                    ToolTip="Load the modules as they currently sit on disk"/>
+                                                            <Button Style="{StaticResource RowSurfaceBtn}"
+                                                                    Content="Build only"
+                                                                    Command="{Binding BuildOnlyCommand}"
+                                                                    ToolTip="Build off-thread without loading (works while loaded too — marks the build ready to apply)"/>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </Popup>
+                                            </StackPanel>
+                                        </Border>
 
-                                            <Button Style="{StaticResource RowDangerBtn}"
-                                                    Content="Unload"
-                                                    Command="{Binding UnloadCommand}"
-                                                    IsEnabled="{Binding IsLoaded}"/>
-                                        </StackPanel>
-                                    </DockPanel>
-                                </Grid>
+                                        <Button Style="{StaticResource RowDangerBtn}"
+                                                Content="Unload"
+                                                Margin="0,0,4,4"
+                                                Command="{Binding UnloadCommand}"
+                                                IsEnabled="{Binding CanUnload}"/>
+
+                                        <CheckBox Style="{StaticResource SmallCheckBox}"
+                                                  Content="Auto-load"
+                                                  IsChecked="{Binding LoadOnStartup}"
+                                                  VerticalAlignment="Center"
+                                                  Margin="4,0,4,4"/>
+                                    </WrapPanel>
+                                </StackPanel>
                             </Border>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>

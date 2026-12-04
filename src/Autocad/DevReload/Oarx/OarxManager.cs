@@ -1,7 +1,10 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 
 #if BRICSCAD
 using Bricscad.ApplicationServices;
@@ -109,6 +112,34 @@ namespace DevReload.Oarx
         public static event Action<string>? Unregistered;
         public static event Action<string>? StateChanged;
 
+        /// <summary>Raised when a sidelined background build finishes (ready to
+        /// load, or failed). Arguments: (groupName, success, summary).</summary>
+        public static event Action<string, bool, string>? BuildNotified;
+
+        /// <summary>Live/recent off-thread operation status per group, projected onto
+        /// the OARX palette card's non-blocking spinner and hover tooltip.</summary>
+        public static OperationTracker Activity { get; } = new();
+
+        /// <summary>Metadata for a freshly built OARX group waiting for the user to
+        /// save drawings and click Apply &amp; Load.</summary>
+        public sealed record ReadyBuildInfo(
+            string Summary,
+            DateTimeOffset BuiltUtc,
+            string? LogPath,
+            IReadOnlyList<string> OutputPaths);
+
+        private static readonly ConcurrentDictionary<string, ReadyBuildInfo> _readyBuilds =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public static ReadyBuildInfo? GetReadyBuild(string name) =>
+            _readyBuilds.TryGetValue(name, out var info) ? info : null;
+
+        public static void ClearReadyBuild(string name)
+        {
+            if (_readyBuilds.TryRemove(name, out _))
+                StateChanged?.Invoke(name);
+        }
+
         // ── Registry ──────────────────────────────────────────────────
 
         public static void Add(OarxRegistration reg)
@@ -195,6 +226,7 @@ namespace DevReload.Oarx
             foreach (var (group, cmd, _) in reg.LoaderCommands)
                 Utils.RemoveCommand(group, cmd);
             reg.LoaderCommands.Clear();
+            _readyBuilds.TryRemove(name, out _);
             _plugins.Remove(name);
             Unregistered?.Invoke(name);
             DevReloadDiagnostics.ThrowIfAny($"OarxManager.UnregisterInMemory({name})", failures);
@@ -403,9 +435,7 @@ namespace DevReload.Oarx
                 }
 
                 ui.Step(ReloadStep.Load);
-                RunPreloads(reg, ui);
-                LoadModules(reg, ui);
-                RunPostloads(reg, ui);
+                SyncAndLoad(reg, ui);
                 ui.Finish("loaded", true);
                 return Result(reg, true, "loaded");
             }
@@ -430,22 +460,35 @@ namespace DevReload.Oarx
             var ui = progress ?? DefaultProgress();
             ui.Begin($"{name}: reload", Cycle);
 
+            var timer = new PhaseTimer();
             OarxDrawingCycle? drawings = null;
             // Reopened once, on every way out: before the verdict when the cycle
             // completes, from the finally on an early return or a throw.
             void Reopen()
             {
-                drawings?.Reopen(ui);
+                if (drawings == null) return;
+                var swReopen = timer.StartPhase();
+                drawings.Reopen(ui);
                 drawings = null;
+                timer.Record("reopen", swReopen);
             }
 
             try
             {
+                var swPre = timer.StartPhase();
                 ui.Step(ReloadStep.Preflight);
-                var resolve = ResolveTargets(reg, ui);
-                if (resolve != null) { ui.Finish(resolve, false); return Result(reg, false, resolve); }
+                // If a pending config change is staged and existing modules already
+                // have resolved paths, skip re-querying MSBuild for the old modules
+                // that are about to be unloaded anyway.
+                if (reg.PendingEntry == null || reg.Modules.Any(m => m.TargetPath == null))
+                {
+                    var resolve = ResolveTargets(reg, ui);
+                    if (resolve != null) { ui.Finish(resolve, false); return Result(reg, false, resolve); }
+                }
                 WarnAboutOtherHosts(ui);
+                timer.Record("preflight", swPre);
 
+                var swUnload = timer.StartPhase();
                 // BricsCAD will not unload a module under its live objects, so the
                 // drawings come out first and go back in after the load. A no-op on
                 // AutoCAD (OarxDrawingCycle).
@@ -488,9 +531,12 @@ namespace DevReload.Oarx
                     return Result(reg, false, msg);
                 }
                 ui.Line("all module files are writable");
+                timer.Record("unload", swUnload);
 
+                var swBuild = timer.StartPhase();
                 ui.Step(ReloadStep.Build);
                 var build = BuildModules(reg, ui);
+                timer.Record("build", swBuild);
                 if (build != null)
                 {
                     string msg = build.Value.Message +
@@ -500,13 +546,15 @@ namespace DevReload.Oarx
                     return Result(reg, false, msg, build.Value.Log);
                 }
 
+                var swLoad = timer.StartPhase();
                 ui.Step(ReloadStep.Load);
-                RunPreloads(reg, ui);
-                LoadModules(reg, ui);
-                RunPostloads(reg, ui);
+                SyncAndLoad(reg, ui);
+                timer.Record("load", swLoad);
                 Reopen();
-                ui.Finish("reloaded", true);
-                return Result(reg, true, "reloaded");
+                string summary = timer.Format("reloaded");
+                ui.Finish(summary, true);
+                DevReloadDiagnostics.Info($"OARX {reg.Name}: {summary}");
+                return Result(reg, true, summary);
             }
             catch (Exception ex)
             {
@@ -620,79 +668,1028 @@ namespace DevReload.Oarx
             return new OarxActionResult("*", true, false, $"unloaded {n} OARX group(s)");
         }
 
+        // ── Off-thread (non-blocking) lifecycle ───────────────────────
+
+        private sealed record OarxTargetQuerySpec(
+            string Name,
+            string ProfileName,
+            string WorktreePath,
+            string SolutionDirectory,
+            string BuildConfiguration,
+            string? BuildFolder,
+            string? Problem,
+            IReadOnlyList<string> EffectiveProperties,
+            IReadOnlyList<(string ProjectFilePath, string ProjectName, string? ExistingTargetPath)> Modules);
+
+        private sealed record OarxBuildInputs(
+            string Name,
+            string BuildConfiguration,
+            string SolutionDirectory,
+            string? BuildFolder,
+            IReadOnlyList<string> EffectiveProperties,
+            IReadOnlyList<string> ProjectFilePaths,
+            IReadOnlyList<string> TargetPaths);
+
+        private static OarxTargetQuerySpec SnapshotQuerySpec(OarxRegistration reg) =>
+            new(
+                Name: reg.Name,
+                ProfileName: reg.ProfileName,
+                WorktreePath: reg.WorktreePath,
+                SolutionDirectory: reg.SolutionDirectory,
+                BuildConfiguration: reg.BuildConfiguration,
+                BuildFolder: reg.BuildFolder,
+                Problem: reg.Problem,
+                EffectiveProperties: reg.EffectiveMsBuildProperties.ToList(),
+                Modules: reg.Modules.Select(m => (m.ProjectFilePath, m.ProjectName, m.TargetPath)).ToList());
+
+        /// <summary>Resolve every module's TargetPath in parallel off the main thread.
+        /// Pure filesystem + MSBuild evaluation — touches no CAD APIs.</summary>
+        private static (string[]? Targets, string? Error) ResolveTargetsOffThread(
+            OarxTargetQuerySpec spec, Action<string>? onLine)
+        {
+            if (spec.Problem != null)
+                return (null, spec.Problem);
+            if (!Directory.Exists(spec.WorktreePath))
+                return (null,
+                    $"profile '{spec.ProfileName}': worktree folder not found: {spec.WorktreePath}. " +
+                    "Activate another profile, or remove this one in the profiles window.");
+            if (spec.Modules.Count == 0)
+                return (null, $"'{spec.Name}' has no modules registered.");
+            if (!Directory.Exists(spec.SolutionDirectory))
+                return (null, $"solution directory does not exist: {spec.SolutionDirectory}");
+
+            foreach (var (proj, _, _) in spec.Modules)
+                if (!File.Exists(proj))
+                    return (null, $"project file not found: {proj}");
+
+            var projectPaths = spec.Modules.Select(m => m.ProjectFilePath).ToList();
+            string?[] resolved = BuildService.QueryMsBuildPropertyBatch(
+                projectPaths, "TargetPath", spec.BuildConfiguration, Platform,
+                spec.SolutionDirectory, spec.EffectiveProperties);
+
+            var targets = new string[spec.Modules.Count];
+            for (int i = 0; i < spec.Modules.Count; i++)
+            {
+                string? target = resolved[i];
+                string projName = spec.Modules[i].ProjectName;
+                if (string.IsNullOrEmpty(target))
+                    return (null,
+                        $"MSBuild could not resolve TargetPath for '{projName}' " +
+                        $"({spec.BuildConfiguration}|{Platform}). " +
+                        "Check the configuration exists and the project evaluates.");
+
+                string? outside = OarxBuildFolder.CheckInside(spec.BuildFolder, projName, target!);
+                if (outside != null) return (null, outside);
+
+                // Validate extension (.arx / .dbx / .crx).
+                _ = OarxModule.KindOf(target!);
+                targets[i] = target!;
+                onLine?.Invoke($"{projName} -> {Path.GetFileName(target!)}");
+            }
+            return (targets, null);
+        }
+
+        /// <summary>
+        /// Build an OARX group completely off-thread into its persistent build
+        /// folder while CAD keeps drawings open and runs out of the frozen
+        /// <c>.live</c> folder. When finished, marks the group Ready to Load and
+        /// notifies the user so they can save their drawing and swap in ~2 seconds.
+        /// </summary>
+        public static async Task<OarxActionResult> StageBuildAsync(
+            string name, CancellationToken ct = default)
+        {
+            if (!Activity.TryBegin(name, "Build", "Resolving outputs...", out var op))
+                return new OarxActionResult(
+                    name, false, IsLoaded(name), $"'{name}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var token = linked.Token;
+            var timer = new PhaseTimer();
+
+            try
+            {
+                // Phase 1 (Main thread — instant): snapshot what will be built (pending profile if staged).
+                var snap = await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                        return ((OarxTargetQuerySpec?)null, false);
+                    var buildReg = reg.PendingEntry != null
+                        ? OarxConfigLoader.BuildRegistration(reg.PendingEntry)
+                        : reg;
+                    return (SnapshotQuerySpec(buildReg), true);
+                }, token).ConfigureAwait(false);
+
+                if (!snap.Item2 || snap.Item1 == null)
+                {
+                    op.Complete(false, "not registered");
+                    return new OarxActionResult(name, false, false, "not registered");
+                }
+
+                var spec = snap.Item1;
+
+                // Phase 2 (Off-thread): resolve TargetPaths in parallel.
+                var swPre = timer.StartPhase();
+                var (targets, resolveErr) = await Task.Run(
+                    () => ResolveTargetsOffThread(spec, op.AddLine), token).ConfigureAwait(false);
+                timer.Record("preflight", swPre);
+
+                if (resolveErr != null || targets == null)
+                {
+                    string err = resolveErr ?? "failed to resolve outputs";
+                    op.Complete(false, err);
+                    CadMainThread.PostEditorMessage($"\n[OARX] {name}: {err}");
+                    BuildNotified?.Invoke(name, false, err);
+                    return new OarxActionResult(name, false, IsLoaded(name), err);
+                }
+
+                // CAD loads from the sibling .live copy, so the build folder is
+                // normally completely unlocked. If a target in the build folder IS
+                // locked (e.g., loaded directly from the build folder outside DevReload,
+                // or held by another host), say so clearly before compiling.
+                var locked = targets.Where(t => !OarxModuleHost.IsFileWritable(t)).ToList();
+                if (locked.Count > 0)
+                {
+                    string why = string.Join(" ", locked.Select(OarxModuleHost.DescribeStillLocked));
+                    string err =
+                        $"Build folder is locked ({why}) Unload once so DevReload can load from " +
+                        $"{OarxLiveSlot.LiveSuffix}, or close the other host holding the build folder.";
+                    op.Complete(false, err);
+                    CadMainThread.PostEditorMessage($"\n[OARX] {name}: {err}");
+                    BuildNotified?.Invoke(name, false, err);
+                    return new OarxActionResult(name, false, IsLoaded(name), err);
+                }
+
+                // Phase 3 (Off-thread — long compile): CAD stays 100% free on its frozen .live copy!
+                op.SetPhase("Building...");
+                var swBuild = timer.StartPhase();
+                var projectPaths = spec.Modules.Select(m => m.ProjectFilePath).ToList();
+                GroupBuildResult buildResult = await Task.Run(() =>
+                    BuildService.BuildProjects(
+                        projectPaths, spec.BuildConfiguration, Platform,
+                        progress: null, solutionDir: spec.SolutionDirectory,
+                        runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                        extraProperties: spec.EffectiveProperties,
+                        preResolvedTargetPaths: targets),
+                    token).ConfigureAwait(false);
+                timer.Record("build", swBuild);
+
+                string? logPath = BuildService.WriteBuildLog(
+                    spec.Name,
+                    buildResult.Log,
+                    $"OARX {spec.Name} background build ({spec.BuildConfiguration}|{Platform}) — {(buildResult.Success ? "SUCCEEDED" : "FAILED")} in {swBuild.Elapsed.TotalSeconds:0.0}s");
+
+                if (!buildResult.Success)
+                {
+                    string where = buildResult.FailedProjects.Count > 0
+                        ? string.Join(", ", buildResult.FailedProjects.Select(p => $"'{p}'"))
+                        : $"group '{spec.Name}'";
+                    string headline = timer.Format($"build FAILED in {where} ({buildResult.Errors} error(s))");
+                    op.Complete(false, FormatFailureTooltipSummary(headline, buildResult.Log), logPath);
+                    DevReloadDiagnostics.Info($"OARX {spec.Name}: {headline}" + (logPath != null ? $" (log: {logPath})" : ""));
+                    CadMainThread.PostEditorMessage($"\n[OARX] {spec.Name}: {headline} (existing modules remain loaded).");
+                    BuildNotified?.Invoke(spec.Name, false, headline);
+                    return new OarxActionResult(name, false, IsLoaded(name), headline, null, buildResult.Log);
+                }
+
+                // Validate outputs inside BuildFolder.
+                var outputs = new List<string>(targets.Length);
+                for (int i = 0; i < projectPaths.Count; i++)
+                {
+                    string projName = Path.GetFileNameWithoutExtension(projectPaths[i]);
+                    string? output = buildResult.OutputPaths[i];
+                    if (output == null)
+                    {
+                        string msg = $"the build succeeded but MSBuild reported no output for '{projName}'.";
+                        op.Complete(false, msg, logPath);
+                        BuildNotified?.Invoke(spec.Name, false, msg);
+                        return new OarxActionResult(name, false, IsLoaded(name), msg, null, buildResult.Log);
+                    }
+                    string? outside = OarxBuildFolder.CheckInside(spec.BuildFolder, projName, output);
+                    if (outside != null)
+                    {
+                        op.Complete(false, outside, logPath);
+                        BuildNotified?.Invoke(spec.Name, false, outside);
+                        return new OarxActionResult(name, false, IsLoaded(name), outside, null, buildResult.Log);
+                    }
+                    outputs.Add(output);
+                }
+
+                string summary = timer.Format("built");
+                _readyBuilds[name] = new ReadyBuildInfo(summary, DateTimeOffset.UtcNow, logPath, outputs);
+                op.Complete(true, $"Ready to load — {summary}", logPath);
+                DevReloadDiagnostics.Info($"OARX {spec.Name}: READY TO LOAD ({summary})" + (logPath != null ? $" (log: {logPath})" : ""));
+                CadMainThread.PostEditorMessage(
+                    $"\n[OARX] {spec.Name}: READY TO LOAD ({summary}) — save your drawing and click 'Apply & Load' in DevReload.");
+                StateChanged?.Invoke(name);
+                BuildNotified?.Invoke(spec.Name, true, summary);
+                return new OarxActionResult(name, true, IsLoaded(name), $"ready to load ({summary})",
+                    spec.Modules.Select(m => m.ProjectName).ToList());
+            }
+            catch (OperationCanceledException)
+            {
+                op.Complete(false, "cancelled");
+                CadMainThread.PostEditorMessage($"\n[OARX] {name}: build cancelled.");
+                return new OarxActionResult(name, false, IsLoaded(name), "cancelled");
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"OarxManager.StageBuildAsync({name})", ex);
+                op.Complete(false, ex.Message);
+                CadMainThread.PostEditorMessage($"\n[OARX] {name}: FAILED — {ex.Message}");
+                BuildNotified?.Invoke(name, false, ex.Message);
+                return new OarxActionResult(name, false, IsLoaded(name), ex.Message);
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Swap in a freshly compiled build that was staged by <see cref="StageBuildAsync"/>:
+        /// close drawings (refusing cleanly if any are unsaved, preserving ready state),
+        /// unload old modules, incrementally sync changed runtime files into <c>.live</c>,
+        /// load from <c>.live</c>, and reopen drawings — typically ~1–3 seconds with zero
+        /// compilation.
+        /// </summary>
+        public static async Task<OarxActionResult> ApplyReadyBuildAsync(
+            string name,
+            ModifiedDrawings modifiedDrawings = ModifiedDrawings.Refuse,
+            CancellationToken ct = default)
+        {
+            if (!_readyBuilds.TryGetValue(name, out var ready))
+                return new OarxActionResult(name, false, IsLoaded(name), "no staged build ready to load");
+
+            if (!Activity.TryBegin(name, "Apply", "Waiting for CAD idle...", out var op))
+                return new OarxActionResult(
+                    name, false, IsLoaded(name), $"'{name}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var timer = new PhaseTimer();
+            var progress = new ActivityProgressAdapter(op);
+
+            try
+            {
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                    {
+                        op.Complete(false, "not registered");
+                        return new OarxActionResult(name, false, false, "not registered");
+                    }
+
+                    OarxDrawingCycle? drawings = null;
+                    void Reopen()
+                    {
+                        if (drawings == null) return;
+                        op.SetPhase("Reopening drawings...");
+                        var swReopen = timer.StartPhase();
+                        var toReopen = drawings;
+                        drawings = null;
+                        toReopen.Reopen(progress);
+                        timer.Record("reopen", swReopen);
+                    }
+
+                    try
+                    {
+                        var swUnload = timer.StartPhase();
+                        if (reg.IsLoaded || reg.IsPartiallyLoaded)
+                        {
+                            op.SetPhase("Closing drawings & unloading...");
+                            drawings = OarxDrawingCycle.Close(modifiedDrawings, progress, out string? refusal);
+                            if (drawings == null)
+                            {
+                                // Keep _readyBuilds[name] intact so the user can Ctrl+S
+                                // and click Apply & Load again without rebuilding!
+                                op.Complete(false, refusal!);
+                                WriteEditor($"\n[OARX] {name}: {refusal}");
+                                return Result(reg, false, refusal!);
+                            }
+                            UnloadModules(reg, progress);
+                        }
+
+                        if (reg.PendingEntry != null)
+                            reg = ConsumePending(reg, progress);
+                        timer.Record("unload", swUnload);
+
+                        op.SetPhase("Syncing & loading new build...");
+                        var swLoad = timer.StartPhase();
+                        for (int i = 0; i < reg.Modules.Count && i < ready.OutputPaths.Count; i++)
+                            reg.Modules[i].TargetPath = ready.OutputPaths[i];
+
+                        SyncAndLoad(reg, progress);
+                        timer.Record("load", swLoad);
+
+                        Reopen();
+
+                        _readyBuilds.TryRemove(name, out _);
+                        string summary = timer.Format("loaded new build");
+                        WriteEditor($"\n[OARX] {reg.Name}: {summary}");
+                        DevReloadDiagnostics.Info($"OARX {reg.Name}: {summary}");
+                        op.Complete(true, summary, ready.LogPath);
+                        return Result(reg, true, summary);
+                    }
+                    catch (Exception ex)
+                    {
+                        Reopen();
+                        DevReloadDiagnostics.Report($"OarxManager.ApplyReadyBuildAsync({name})", ex);
+                        op.Complete(false, ex.Message, ready.LogPath);
+                        WriteEditor($"\n[OARX] {name}: FAILED — {ex.Message}");
+                        return Result(reg, false, ex.Message);
+                    }
+                }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                op.Complete(false, "cancelled");
+                return new OarxActionResult(name, false, IsLoaded(name), "cancelled");
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Non-blocking full OARX reload (used by MCP <c>oarx_reload</c>, CLI commands,
+        /// and unloaded UI Reload): when the build folder is writable (the normal case
+        /// because CAD runs out of <c>.live</c>), compiles off-thread BEFORE closing
+        /// drawings or unloading modules, so a failed build leaves drawings open and
+        /// old modules untouched and CAD only pauses for the ~2 s unload/sync/load/reopen
+        /// swap. Falls back to unload-then-build if the build folder is currently locked.
+        /// </summary>
+        public static async Task<OarxActionResult> ReloadAsync(
+            string name,
+            ModifiedDrawings modifiedDrawings = ModifiedDrawings.Refuse,
+            CancellationToken ct = default)
+        {
+            if (!Activity.TryBegin(name, "Reload", "Resolving outputs...", out var op))
+                return new OarxActionResult(
+                    name, false, false, $"'{name}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var token = linked.Token;
+            var timer = new PhaseTimer();
+            OarxDrawingCycle? drawings = null;
+            var progress = new ActivityProgressAdapter(op);
+
+            async Task ReopenOnMainThreadAsync()
+            {
+                if (drawings == null || CadMainThread.ShutdownToken.IsCancellationRequested)
+                    return;
+                var toReopen = drawings;
+                drawings = null;
+                op.SetPhase("Reopening drawings...");
+                var swReopen = timer.StartPhase();
+                await CadMainThread.RunWhenIdleAsync(() => toReopen.Reopen(progress), CancellationToken.None)
+                    .ConfigureAwait(false);
+                timer.Record("reopen", swReopen);
+            }
+
+            try
+            {
+                // Phase 1 (Main thread — instant): snapshot current & optional pending config.
+                var snap = await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                        return ((OarxTargetQuerySpec?)null, (OarxTargetQuerySpec?)null, false);
+                    var current = SnapshotQuerySpec(reg);
+                    OarxTargetQuerySpec? pending = null;
+                    if (reg.PendingEntry != null)
+                        pending = SnapshotQuerySpec(OarxConfigLoader.BuildRegistration(reg.PendingEntry));
+                    return (current, pending, true);
+                }, token).ConfigureAwait(false);
+
+                if (!snap.Item3 || snap.Item1 == null)
+                {
+                    op.Complete(false, "not registered");
+                    return new OarxActionResult(name, false, false, "not registered");
+                }
+
+                // Phase 2 (Off-thread): resolve TargetPaths in parallel.
+                var swPre = timer.StartPhase();
+                string[]? currentTargets = null;
+                string[]? pendingTargets = null;
+
+                var preflightErr = await Task.Run(() =>
+                {
+                    var curSpec = snap.Item1;
+                    var pendSpec = snap.Item2;
+
+                    if (pendSpec == null || curSpec.Modules.Any(m => m.ExistingTargetPath == null))
+                    {
+                        var (targets, err) = ResolveTargetsOffThread(curSpec, op.AddLine);
+                        if (err != null) return err;
+                        currentTargets = targets;
+                    }
+                    else
+                    {
+                        currentTargets = curSpec.Modules.Select(m => m.ExistingTargetPath!).ToArray();
+                    }
+
+                    if (pendSpec != null)
+                    {
+                        var (targets, err) = ResolveTargetsOffThread(pendSpec, op.AddLine);
+                        if (err != null) return err;
+                        pendingTargets = targets;
+                    }
+                    return (string?)null;
+                }, token).ConfigureAwait(false);
+
+                timer.Record("preflight", swPre);
+
+                if (preflightErr != null)
+                {
+                    op.Complete(false, preflightErr);
+                    CadMainThread.PostEditorMessage($"\n[OARX] {name}: {preflightErr}");
+                    return await CadMainThread.RunWhenIdleAsync(() =>
+                        _plugins.TryGetValue(name, out var r)
+                            ? Result(r, false, preflightErr)
+                            : new OarxActionResult(name, false, false, preflightErr), CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+
+                // Because CAD runs out of .live, the build folder is normally completely
+                // writable while drawings stay open. Build BEFORE unloading whenever it is!
+                var targetSpec = snap.Item2 ?? snap.Item1;
+                var buildTargets = pendingTargets ?? currentTargets!;
+                bool buildBeforeUnload = buildTargets.All(OarxModuleHost.IsFileWritable);
+
+                if (buildBeforeUnload)
+                {
+                    op.SetPhase("Building...");
+                    CadMainThread.PostEditorMessage($"\n[OARX] {name}: building in background...");
+
+                    var swBuild = timer.StartPhase();
+                    var projectPaths = targetSpec.Modules.Select(m => m.ProjectFilePath).ToList();
+                    GroupBuildResult buildResult = await Task.Run(() =>
+                        BuildService.BuildProjects(
+                            projectPaths, targetSpec.BuildConfiguration, Platform,
+                            progress: null, solutionDir: targetSpec.SolutionDirectory,
+                            runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                            extraProperties: targetSpec.EffectiveProperties,
+                            preResolvedTargetPaths: buildTargets),
+                        token).ConfigureAwait(false);
+                    timer.Record("build", swBuild);
+
+                    string? logPath = BuildService.WriteBuildLog(
+                        targetSpec.Name,
+                        buildResult.Log,
+                        $"OARX {targetSpec.Name} ({targetSpec.BuildConfiguration}|{Platform}) — {(buildResult.Success ? "SUCCEEDED" : "FAILED")} in {swBuild.Elapsed.TotalSeconds:0.0}s");
+
+                    if (!buildResult.Success)
+                    {
+                        string where = buildResult.FailedProjects.Count > 0
+                            ? string.Join(", ", buildResult.FailedProjects.Select(p => $"'{p}'"))
+                            : $"group '{targetSpec.Name}'";
+                        string headline = timer.Format($"build FAILED in {where} ({buildResult.Errors} error(s))");
+                        string fullMsg = headline + " — nothing was closed or unloaded.";
+                        op.Complete(false, FormatFailureTooltipSummary(headline, buildResult.Log), logPath);
+                        DevReloadDiagnostics.Info($"OARX {targetSpec.Name}: {headline}" + (logPath != null ? $" (log: {logPath})" : ""));
+                        CadMainThread.PostEditorMessage($"\n[OARX] {targetSpec.Name}: {fullMsg}");
+                        return await CadMainThread.RunWhenIdleAsync(() =>
+                            _plugins.TryGetValue(name, out var r)
+                                ? Result(r, false, fullMsg, buildResult.Log)
+                                : new OarxActionResult(name, false, false, fullMsg, null, buildResult.Log),
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+
+                    // Validate outputs inside BuildFolder before touching drawings.
+                    for (int i = 0; i < projectPaths.Count; i++)
+                    {
+                        string projName = Path.GetFileNameWithoutExtension(projectPaths[i]);
+                        string? output = buildResult.OutputPaths[i];
+                        if (output == null)
+                        {
+                            string msg = $"the build succeeded but MSBuild reported no output for '{projName}'.";
+                            op.Complete(false, msg, logPath);
+                            return new OarxActionResult(name, false, IsLoaded(name), msg, null, buildResult.Log);
+                        }
+                        string? outside = OarxBuildFolder.CheckInside(targetSpec.BuildFolder, projName, output);
+                        if (outside != null)
+                        {
+                            op.Complete(false, outside, logPath);
+                            return new OarxActionResult(name, false, IsLoaded(name), outside, null, buildResult.Log);
+                        }
+                    }
+
+                    // Build succeeded! Now perform the fast (~2 s) close -> unload -> sync .live -> load -> reopen swap.
+                    op.SetPhase("Waiting for CAD idle...");
+                    return await CadMainThread.RunWhenIdleAsync(() =>
+                    {
+                        if (!_plugins.TryGetValue(name, out var reg))
+                            return new OarxActionResult(name, false, false, "unregistered while building");
+
+                        if (currentTargets != null && currentTargets.Length == reg.Modules.Count)
+                        {
+                            for (int i = 0; i < reg.Modules.Count; i++)
+                                reg.Modules[i].TargetPath = currentTargets[i];
+                        }
+
+                        var swUnload = timer.StartPhase();
+                        if (reg.IsLoaded || reg.IsPartiallyLoaded)
+                        {
+                            op.SetPhase("Closing drawings & unloading...");
+                            drawings = OarxDrawingCycle.Close(modifiedDrawings, progress, out string? refusal);
+                            if (drawings == null)
+                            {
+                                // Keep the freshly compiled outputs ready to apply once the user saves!
+                                string readySummary = timer.Format("built");
+                                _readyBuilds[name] = new ReadyBuildInfo(
+                                    readySummary, DateTimeOffset.UtcNow, logPath,
+                                    buildResult.OutputPaths.OfType<string>().ToList());
+                                op.Complete(false, refusal!, logPath);
+                                WriteEditor($"\n[OARX] {name}: {refusal} (new build is ready — save and apply without rebuilding).");
+                                return Result(reg, false, refusal!);
+                            }
+                            UnloadModules(reg, progress);
+                        }
+
+                        if (reg.PendingEntry != null)
+                            reg = ConsumePending(reg, progress);
+                        timer.Record("unload", swUnload);
+
+                        op.SetPhase("Syncing & loading modules...");
+                        var swLoad = timer.StartPhase();
+                        for (int i = 0; i < reg.Modules.Count && i < buildResult.OutputPaths.Count; i++)
+                            if (buildResult.OutputPaths[i] != null)
+                                reg.Modules[i].TargetPath = buildResult.OutputPaths[i];
+
+                        SyncAndLoad(reg, progress);
+                        timer.Record("load", swLoad);
+
+                        if (drawings != null)
+                        {
+                            op.SetPhase("Reopening drawings...");
+                            var swReopen = timer.StartPhase();
+                            var toReopen = drawings;
+                            drawings = null;
+                            toReopen.Reopen(progress);
+                            timer.Record("reopen", swReopen);
+                        }
+
+                        _readyBuilds.TryRemove(name, out _);
+                        string summary = timer.Format("reloaded");
+                        WriteEditor($"\n[OARX] {reg.Name}: {summary}");
+                        DevReloadDiagnostics.Info($"OARX {reg.Name}: {summary}" + (logPath != null ? $" (log: {logPath})" : ""));
+                        op.Complete(true, summary, logPath);
+                        return Result(reg, true, summary);
+                    }, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                // Fallback when the build folder itself is locked (e.g., first reload after
+                // a module was loaded directly from the build folder): unload first, then build
+                // off-thread, then sync into .live so all future builds are non-blocking.
+                op.SetPhase("Waiting for CAD idle...");
+                var swUnloadFallback = timer.StartPhase();
+                var prep = await CadMainThread.RunWhenIdleAsync<(OarxBuildInputs? Inputs, OarxActionResult? EarlyResult)>(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                        return (null, new OarxActionResult(name, false, false, "not registered"));
+
+                    op.SetPhase("Closing drawings & unloading...");
+                    if (currentTargets != null && currentTargets.Length == reg.Modules.Count)
+                    {
+                        for (int i = 0; i < reg.Modules.Count; i++)
+                            reg.Modules[i].TargetPath = currentTargets[i];
+                    }
+
+                    WarnAboutOtherHosts(progress);
+
+                    drawings = OarxDrawingCycle.Close(modifiedDrawings, progress, out string? refusal);
+                    if (drawings == null)
+                        return (null, Result(reg, false, refusal!));
+
+                    UnloadModules(reg, progress);
+
+                    if (reg.PendingEntry != null)
+                    {
+                        reg = ConsumePending(reg, progress);
+                        if (pendingTargets != null && pendingTargets.Length == reg.Modules.Count)
+                        {
+                            for (int i = 0; i < reg.Modules.Count; i++)
+                                reg.Modules[i].TargetPath = pendingTargets[i];
+                        }
+                        else
+                        {
+                            var reResolve = ResolveTargets(reg, progress);
+                            if (reResolve != null)
+                                return (null, Result(reg, false, reResolve));
+                        }
+                    }
+
+                    var locked = reg.Modules
+                        .Where(m => !OarxModuleHost.IsFileWritable(m.TargetPath!))
+                        .ToList();
+                    if (locked.Count > 0)
+                    {
+                        string why = string.Join(" ",
+                            locked.Select(m => OarxModuleHost.DescribeStillLocked(m.TargetPath!)));
+                        string msg =
+                            "ABORTED after unload — the build would fail with LNK1168. " + why +
+                            " Nothing was rebuilt; the modules are UNLOADED.";
+                        progress.Line(msg);
+                        return (null, Result(reg, false, msg));
+                    }
+
+                    op.AddLine("all module files are writable");
+                    WriteEditor($"\n[OARX] {reg.Name}: building in background...");
+
+                    return (new OarxBuildInputs(
+                        Name: reg.Name,
+                        BuildConfiguration: reg.BuildConfiguration,
+                        SolutionDirectory: reg.SolutionDirectory,
+                        BuildFolder: reg.BuildFolder,
+                        EffectiveProperties: reg.EffectiveMsBuildProperties.ToList(),
+                        ProjectFilePaths: reg.Modules.Select(m => m.ProjectFilePath).ToList(),
+                        TargetPaths: reg.Modules.Select(m => m.TargetPath!).ToList()), null);
+                }, token).ConfigureAwait(false);
+                timer.Record("unload", swUnloadFallback);
+
+                if (prep.EarlyResult != null || prep.Inputs == null)
+                {
+                    await ReopenOnMainThreadAsync().ConfigureAwait(false);
+                    var res = prep.EarlyResult ?? new OarxActionResult(name, false, false, "reload aborted");
+                    op.Complete(false, res.Message);
+                    CadMainThread.PostEditorMessage($"\n[OARX] {name}: {res.Message}");
+                    return res;
+                }
+
+                var inputs = prep.Inputs;
+                op.SetPhase("Building...");
+                var swBuildFb = timer.StartPhase();
+                GroupBuildResult fbResult = await Task.Run(() =>
+                    BuildService.BuildProjects(
+                        inputs.ProjectFilePaths,
+                        inputs.BuildConfiguration,
+                        Platform,
+                        progress: null,
+                        solutionDir: inputs.SolutionDirectory,
+                        runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                        extraProperties: inputs.EffectiveProperties,
+                        preResolvedTargetPaths: inputs.TargetPaths),
+                    token).ConfigureAwait(false);
+                timer.Record("build", swBuildFb);
+
+                string? fbLogPath = BuildService.WriteBuildLog(
+                    inputs.Name,
+                    fbResult.Log,
+                    $"OARX {inputs.Name} ({inputs.BuildConfiguration}|{Platform}) — {(fbResult.Success ? "SUCCEEDED" : "FAILED")} in {swBuildFb.Elapsed.TotalSeconds:0.0}s");
+
+                if (!fbResult.Success)
+                {
+                    await ReopenOnMainThreadAsync().ConfigureAwait(false);
+                    string where = fbResult.FailedProjects.Count > 0
+                        ? string.Join(", ", fbResult.FailedProjects.Select(p => $"'{p}'"))
+                        : $"group '{inputs.Name}'";
+                    string headline = timer.Format($"build FAILED in {where} ({fbResult.Errors} error(s))");
+                    string fullMsg = headline +
+                        ". The modules remain UNLOADED — a native module is mapped from its " +
+                        "file, so it had to be unloaded before the linker could rewrite it.";
+                    op.Complete(false, FormatFailureTooltipSummary(headline, fbResult.Log), fbLogPath);
+                    DevReloadDiagnostics.Info($"OARX {inputs.Name}: {headline}" + (fbLogPath != null ? $" (log: {fbLogPath})" : ""));
+                    CadMainThread.PostEditorMessage($"\n[OARX] {inputs.Name}: {headline}");
+                    return await CadMainThread.RunWhenIdleAsync(() =>
+                        _plugins.TryGetValue(name, out var r)
+                            ? Result(r, false, fullMsg, fbResult.Log)
+                            : new OarxActionResult(name, false, false, fullMsg, null, fbResult.Log),
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+
+                op.SetPhase("Waiting for CAD idle...");
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                        return new OarxActionResult(name, false, false, "unregistered while building");
+
+                    op.SetPhase("Syncing & loading modules...");
+                    var swLoad = timer.StartPhase();
+                    for (int i = 0; i < reg.Modules.Count && i < fbResult.OutputPaths.Count; i++)
+                        if (fbResult.OutputPaths[i] != null)
+                            reg.Modules[i].TargetPath = fbResult.OutputPaths[i];
+
+                    SyncAndLoad(reg, progress);
+                    timer.Record("load", swLoad);
+
+                    if (drawings != null)
+                    {
+                        op.SetPhase("Reopening drawings...");
+                        var swReopen = timer.StartPhase();
+                        var toReopen = drawings;
+                        drawings = null;
+                        toReopen.Reopen(progress);
+                        timer.Record("reopen", swReopen);
+                    }
+
+                    _readyBuilds.TryRemove(name, out _);
+                    string summary = timer.Format("reloaded");
+                    WriteEditor($"\n[OARX] {reg.Name}: {summary}");
+                    DevReloadDiagnostics.Info($"OARX {reg.Name}: {summary}" + (fbLogPath != null ? $" (log: {fbLogPath})" : ""));
+                    op.Complete(true, summary, fbLogPath);
+                    return Result(reg, true, summary);
+                }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                await ReopenOnMainThreadAsync().ConfigureAwait(false);
+                op.Complete(false, "cancelled");
+                CadMainThread.PostEditorMessage($"\n[OARX] {name}: reload cancelled.");
+                return new OarxActionResult(name, false, false, "cancelled");
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"OarxManager.ReloadAsync({name})", ex);
+                await ReopenOnMainThreadAsync().ConfigureAwait(false);
+                op.Complete(false, ex.Message);
+                CadMainThread.PostEditorMessage($"\n[OARX] {name}: FAILED — {ex.Message}");
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                    _plugins.TryGetValue(name, out var r)
+                        ? Result(r, false, ex.Message)
+                        : new OarxActionResult(name, false, false, ex.Message),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        /// <summary>Non-blocking OARX BuildOnly: runs off-thread (works whether loaded
+        /// or unloaded via <see cref="StageBuildAsync"/>).</summary>
+        public static Task<OarxActionResult> BuildOnlyAsync(
+            string name, CancellationToken ct = default) =>
+            StageBuildAsync(name, ct);
+
+        /// <summary>Non-blocking OARX Load: resolves targets and builds any missing
+        /// modules off-thread, then loads on CAD's main thread.</summary>
+        public static async Task<OarxActionResult> LoadAsync(
+            string name, CancellationToken ct = default)
+        {
+            if (!Activity.TryBegin(name, "Load", "Checking state...", out var op))
+                return new OarxActionResult(
+                    name, false, false, $"'{name}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var token = linked.Token;
+            var timer = new PhaseTimer();
+            var progress = new ActivityProgressAdapter(op);
+
+            try
+            {
+                var init = await CadMainThread.RunWhenIdleAsync<(OarxTargetQuerySpec? Spec, OarxActionResult? EarlyResult)>(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                        return (null, new OarxActionResult(name, false, false, "not registered"));
+
+                    if (reg.IsLoaded)
+                    {
+                        RunPreloads(reg, progress);
+                        RunPostloads(reg, progress);
+                        string msg = reg.PendingEntry == null
+                            ? "already loaded (companions ensured)"
+                            : "already loaded (companions ensured); a staged config " +
+                              "change applies at the next reload";
+                        return (null, Result(reg, true, msg));
+                    }
+
+                    if (reg.PendingEntry != null)
+                    {
+                        if (reg.IsPartiallyLoaded)
+                            UnloadModules(reg, progress);
+                        reg = ConsumePending(reg, progress);
+                    }
+
+                    return (SnapshotQuerySpec(reg), null);
+                }, token).ConfigureAwait(false);
+
+                if (init.EarlyResult != null || init.Spec == null)
+                {
+                    var early = init.EarlyResult ?? new OarxActionResult(name, false, false, "not registered");
+                    op.Complete(early.Success, early.Message);
+                    return early;
+                }
+
+                var spec = init.Spec;
+                op.SetPhase("Resolving outputs...");
+                var swPre = timer.StartPhase();
+                var (targets, resolveErr) = await Task.Run(
+                    () => ResolveTargetsOffThread(spec, op.AddLine), token).ConfigureAwait(false);
+                timer.Record("preflight", swPre);
+
+                if (resolveErr != null || targets == null)
+                {
+                    op.Complete(false, resolveErr ?? "failed to resolve outputs");
+                    CadMainThread.PostEditorMessage($"\n[OARX] {name}: {resolveErr}");
+                    return new OarxActionResult(name, false, false, resolveErr ?? "failed to resolve outputs");
+                }
+
+                string? logPath = null;
+                int missingCount = targets.Count(t => !File.Exists(t));
+                if (missingCount > 0)
+                {
+                    // Clear any partially-loaded state before building.
+                    await CadMainThread.RunWhenIdleAsync(() =>
+                    {
+                        if (_plugins.TryGetValue(name, out var r))
+                        {
+                            for (int i = 0; i < r.Modules.Count && i < targets.Length; i++)
+                                r.Modules[i].TargetPath = targets[i];
+                            if (r.IsPartiallyLoaded) UnloadModules(r, progress);
+                        }
+                    }, token).ConfigureAwait(false);
+
+                    op.SetPhase($"Building {missingCount} missing module(s)...");
+                    var swBuild = timer.StartPhase();
+                    var projectPaths = spec.Modules.Select(m => m.ProjectFilePath).ToList();
+                    GroupBuildResult buildResult = await Task.Run(() =>
+                        BuildService.BuildProjects(
+                            projectPaths, spec.BuildConfiguration, Platform,
+                            progress: null, solutionDir: spec.SolutionDirectory,
+                            runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                            extraProperties: spec.EffectiveProperties,
+                            preResolvedTargetPaths: targets),
+                        token).ConfigureAwait(false);
+                    timer.Record("build", swBuild);
+
+                    logPath = BuildService.WriteBuildLog(
+                        spec.Name,
+                        buildResult.Log,
+                        $"OARX {spec.Name} load-build ({spec.BuildConfiguration}|{Platform}) — {(buildResult.Success ? "SUCCEEDED" : "FAILED")} in {swBuild.Elapsed.TotalSeconds:0.0}s");
+
+                    if (!buildResult.Success)
+                    {
+                        string where = buildResult.FailedProjects.Count > 0
+                            ? string.Join(", ", buildResult.FailedProjects.Select(p => $"'{p}'"))
+                            : $"group '{spec.Name}'";
+                        string headline = timer.Format($"build FAILED in {where} ({buildResult.Errors} error(s))");
+                        op.Complete(false, FormatFailureTooltipSummary(headline, buildResult.Log), logPath);
+                        CadMainThread.PostEditorMessage($"\n[OARX] {spec.Name}: {headline}");
+                        return new OarxActionResult(name, false, false, headline, null, buildResult.Log);
+                    }
+                }
+
+                op.SetPhase("Waiting for CAD idle...");
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    if (!_plugins.TryGetValue(name, out var reg))
+                        return new OarxActionResult(name, false, false, "unregistered while loading");
+
+                    op.SetPhase("Loading modules...");
+                    var swLoad = timer.StartPhase();
+                    for (int i = 0; i < reg.Modules.Count && i < targets.Length; i++)
+                        reg.Modules[i].TargetPath = targets[i];
+                    if (reg.IsPartiallyLoaded)
+                        UnloadModules(reg, progress);
+
+                    SyncAndLoad(reg, progress);
+                    timer.Record("load", swLoad);
+
+                    string summary = timer.Format("loaded");
+                    WriteEditor($"\n[OARX] {reg.Name}: {summary}");
+                    DevReloadDiagnostics.Info($"OARX {reg.Name}: {summary}");
+                    op.Complete(true, summary, logPath);
+                    return Result(reg, true, summary);
+                }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                op.Complete(false, "cancelled");
+                return new OarxActionResult(name, false, false, "cancelled");
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"OarxManager.LoadAsync({name})", ex);
+                op.Complete(false, ex.Message);
+                CadMainThread.PostEditorMessage($"\n[OARX] {name}: FAILED — {ex.Message}");
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                    _plugins.TryGetValue(name, out var r)
+                        ? Result(r, false, ex.Message)
+                        : new OarxActionResult(name, false, false, ex.Message),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        private static string FormatFailureTooltipSummary(string headline, string? log)
+        {
+            if (string.IsNullOrWhiteSpace(log)) return headline;
+            var errLines = log.Split('\n')
+                .Where(BuildService.IsErrorLine)
+                .Select(OperationTracker.TidyBuildLine)
+                .Where(l => l.Length > 0)
+                .Take(4)
+                .ToList();
+            return errLines.Count == 0
+                ? headline
+                : headline + "\n" + string.Join("\n", errLines.Select(l => "  " + l));
+        }
+
+        private static void WriteEditor(string text)
+        {
+            try { Application.DocumentManager.MdiActiveDocument?.Editor?.WriteMessage(text); }
+            catch { /* best effort */ }
+        }
+
+        private sealed class ActivityProgressAdapter : IReloadProgress
+        {
+            private readonly OperationTracker.OperationHandle _op;
+            public ActivityProgressAdapter(OperationTracker.OperationHandle op) => _op = op;
+            public void Begin(string title, ReloadCycle cycle) { }
+            public void Step(ReloadStep step) { }
+            public void Line(string text) => _op.AddLine(text);
+            public void Finish(string verdict, bool ok) { }
+        }
+
         // ── Steps ─────────────────────────────────────────────────────
 
-        /// <summary>Ask MSBuild where each module lands. Returns null on success,
-        /// or the reason it could not be resolved — never a guessed path.</summary>
+        /// <summary>Ask MSBuild where each module lands (in parallel). Returns null on
+        /// success, or the reason it could not be resolved — never a guessed path.</summary>
         private static string? ResolveTargets(OarxRegistration reg, IReloadProgress ui)
         {
-            if (reg.Problem != null)
-                return reg.Problem;
-            // Checked on every cycle, not just on save: agents remove worktrees,
-            // and a profile pointing at a vanished folder must say so rather
-            // than build something else.
-            if (!Directory.Exists(reg.WorktreePath))
-                return $"profile '{reg.ProfileName}': worktree folder not found: {reg.WorktreePath}. " +
-                       "Activate another profile, or remove this one in the profiles window.";
-            if (reg.Modules.Count == 0)
-                return $"'{reg.Name}' has no modules registered.";
+            var (targets, err) = ResolveTargetsOffThread(SnapshotQuerySpec(reg), ui.Line);
+            if (err != null || targets == null) return err ?? "failed to resolve outputs";
 
-            string solutionDir = reg.SolutionDirectory;
-            if (!Directory.Exists(solutionDir))
-                return $"solution directory does not exist: {solutionDir}";
-
-            foreach (var m in reg.Modules)
+            for (int i = 0; i < reg.Modules.Count; i++)
             {
-                string proj = m.ProjectFilePath;
-                if (!File.Exists(proj))
-                    return $"project file not found: {proj}";
-
-                string? target = BuildService.QueryMsBuildProperty(
-                    proj, "TargetPath", reg.BuildConfiguration, Platform, solutionDir,
-                    reg.EffectiveMsBuildProperties);
-
-                if (string.IsNullOrEmpty(target))
-                    return $"MSBuild could not resolve TargetPath for '{m.ProjectName}' " +
-                           $"({reg.BuildConfiguration}|{Platform}). " +
-                           "Check the configuration exists and the project evaluates.";
-
-                string? outside = OarxBuildFolder.CheckInside(reg.BuildFolder, m.ProjectName, target);
-                if (outside != null) return outside;
-
-                m.TargetPath = target;
-                _ = m.Kind; // throws OarxModuleException if the extension is not ObjectARX
-                ui.Line($"{m.ProjectName} -> {Path.GetFileName(target)}");
+                reg.Modules[i].TargetPath = targets[i];
+                _ = reg.Modules[i].Kind; // throws OarxModuleException if the extension is not ObjectARX
             }
             return null;
         }
+
+        /// <summary>
+        /// Sync each module's build output directory into its frozen sibling
+        /// <c>.live</c> folder, then run preloads, load modules from <c>.live</c>,
+        /// and run postloads. Keeps the build folder completely unlocked for
+        /// background builds while CAD runs.
+        /// </summary>
+        private static void SyncAndLoad(OarxRegistration reg, IReloadProgress ui)
+        {
+            var byDir = reg.Modules
+                .Where(m => !string.IsNullOrEmpty(m.TargetPath))
+                .GroupBy(m => Path.GetDirectoryName(Path.GetFullPath(m.TargetPath!))!,
+                         StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var buildOutDirs = byDir.Select(g => g.Key).ToList();
+
+            foreach (var group in byDir)
+            {
+                var required = group.Select(m => Path.GetFileName(m.TargetPath!)).ToList();
+                var sync = OarxLiveSlot.SyncDirectory(group.Key, required);
+                ui.Line($"synced {sync.CopiedFiles} file(s) to {Path.GetFileName(OarxLiveSlot.LiveDirFor(group.Key))} ({sync.SkippedUnchanged} unchanged)");
+                foreach (string skipped in sync.SkippedLockedCompanions)
+                    ui.Line($"kept pinned companion '{skipped}' in {OarxLiveSlot.LiveSuffix}");
+            }
+
+            RunPreloads(reg, ui, buildOutDirs);
+            LoadModules(reg, ui);
+            RunPostloads(reg, ui, buildOutDirs);
+        }
+
+        private static IReadOnlyList<string> ResolvedBuildOutDirs(OarxRegistration reg) =>
+            reg.Modules
+                .Select(m => m.TargetPath)
+                .Where(p => !string.IsNullOrEmpty(p))
+                .Select(p => Path.GetDirectoryName(Path.GetFullPath(p!))!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
         /// <summary>Companions that come BEFORE the modules: full-path native pins
         /// (so base-name references bind to the canonical copies) and managed
         /// assemblies that must be running while a module initialises (a trace UI
         /// listening for a dbx's load-time logs).</summary>
-        private static void RunPreloads(OarxRegistration reg, IReloadProgress ui)
+        private static void RunPreloads(
+            OarxRegistration reg, IReloadProgress ui, IReadOnlyList<string>? buildOutDirs = null)
         {
+            var dirs = buildOutDirs ?? ResolvedBuildOutDirs(reg);
             foreach (var p in reg.PreloadNativeModules)
-                OarxCompanionHost.PinNative(p, ui);
+                OarxCompanionHost.PinNative(OarxLiveSlot.MapCompanionPath(p, dirs), ui);
             foreach (var p in reg.PreloadManagedAssemblies)
-                OarxCompanionHost.LoadManaged(p, ui);
+                OarxCompanionHost.LoadManaged(OarxLiveSlot.MapCompanionPath(p, dirs), ui);
         }
 
         /// <summary>Companions that come AFTER the modules: managed assemblies
         /// that import from a module and must not be the thing that maps it
         /// (a mixed-mode interop over the group's dbx).</summary>
-        private static void RunPostloads(OarxRegistration reg, IReloadProgress ui)
+        private static void RunPostloads(
+            OarxRegistration reg, IReloadProgress ui, IReadOnlyList<string>? buildOutDirs = null)
         {
+            var dirs = buildOutDirs ?? ResolvedBuildOutDirs(reg);
             foreach (var p in reg.PostloadManagedAssemblies)
-                OarxCompanionHost.LoadManaged(p, ui);
+                OarxCompanionHost.LoadManaged(OarxLiveSlot.MapCompanionPath(p, dirs), ui);
         }
 
         private static void LoadModules(OarxRegistration reg, IReloadProgress ui)
         {
             foreach (var m in reg.Modules)
             {
-                OarxModuleHost.Load(m.TargetPath!);
-                ui.Line($"loaded {m.ModuleFileName}");
+                string livePath = OarxLiveSlot.LivePathFor(m.TargetPath!);
+                OarxModuleHost.Load(livePath);
+                ui.Line($"loaded {m.ModuleFileName} (from {OarxLiveSlot.LiveSuffix})");
             }
             StateChanged?.Invoke(reg.Name);
         }
@@ -726,13 +1723,27 @@ namespace DevReload.Oarx
             ui.Line($"building {string.Join(", ", reg.Modules.Select(m => m.ProjectName))} " +
                     $"({reg.BuildConfiguration}|{Platform})");
 
+            // Pass pre-resolved TargetPaths so BuildProjects skips re-spawning
+            // MSBuild -getProperty:TargetPath for every module we just queried.
+            IReadOnlyList<string>? preResolved = reg.Modules.All(m => !string.IsNullOrEmpty(m.TargetPath))
+                ? reg.Modules.Select(m => m.TargetPath!).ToList()
+                : null;
+
             // The HUD's own sink already streams every build line, so the
             // BuildService progress callback is left null here — routing it
             // through ui.Line as well would report each line twice.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             var result = BuildService.BuildProjects(
                 reg.Modules.Select(m => m.ProjectFilePath).ToList(),
                 reg.BuildConfiguration, Platform, null, reg.SolutionDirectory,
-                new PumpedBuildRunner(ui), reg.EffectiveMsBuildProperties);
+                new PumpedBuildRunner(ui), reg.EffectiveMsBuildProperties,
+                preResolvedTargetPaths: preResolved);
+            sw.Stop();
+
+            BuildService.WriteBuildLog(
+                reg.Name,
+                result.Log,
+                $"OARX {reg.Name} ({reg.BuildConfiguration}|{Platform}) — {(result.Success ? "SUCCEEDED" : "FAILED")} in {sw.Elapsed.TotalSeconds:0.0}s");
 
             if (!result.Success)
             {
@@ -818,9 +1829,16 @@ namespace DevReload.Oarx
                 reg.LoaderCommands.Add((group, cmd, cb));
             }
 
-            Add("LOAD", () => Load(name));
-            Add("DEV", () => Reload(name));
+            Add("LOAD", () => FireAndForget(LoadAsync(name), $"{name}: LOAD"));
+            Add("DEV", () => FireAndForget(ReloadAsync(name), $"{name}: DEV"));
             Add("UNLOAD", () => Unload(name));
+        }
+
+        private static void FireAndForget(Task task, string context)
+        {
+            _ = task.ContinueWith(
+                t => DevReloadDiagnostics.Report(context, t.Exception!.GetBaseException()),
+                TaskContinuationOptions.OnlyOnFaulted);
         }
 
         // ── Helpers ───────────────────────────────────────────────────

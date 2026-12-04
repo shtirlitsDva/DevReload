@@ -34,6 +34,26 @@ namespace DevReload.ViewModels
             OarxManager.Registered += OnOarxRegistered;
             OarxManager.Unregistered += OnOarxUnregistered;
             OarxManager.StateChanged += OnOarxStateChanged;
+            OarxManager.Activity.Changed += OnOarxActivityChanged;
+            OarxManager.BuildNotified += OnOarxBuildNotified;
+        }
+
+        private void OnOarxBuildNotified(string name, bool success, string message)
+        {
+            _dispatcher.BeginInvoke(() => BuildToastWindow.ShowForOarx(name, success, message));
+        }
+
+        private void OnOarxActivityChanged(string name)
+        {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.BeginInvoke(() => OnOarxActivityChanged(name));
+                return;
+            }
+
+            OarxPlugins.FirstOrDefault(
+                    p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                ?.RefreshActivity();
         }
 
         private void OnOarxStateChanged(string name)
@@ -83,12 +103,18 @@ namespace DevReload.ViewModels
 
             var vm = OarxPlugins.FirstOrDefault(
                 p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (vm != null) OarxPlugins.Remove(vm);
+            if (vm != null)
+            {
+                vm.StopActivityTimer();
+                OarxPlugins.Remove(vm);
+            }
             HasOarxPlugins = OarxPlugins.Count > 0;
         }
 
         private void LoadOarxFromConfig()
         {
+            foreach (var item in OarxPlugins)
+                item.StopActivityTimer();
             OarxPlugins.Clear();
             foreach (var entry in _config.OarxPlugins)
                 AddOarxCard(entry);

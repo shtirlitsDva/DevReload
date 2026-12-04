@@ -72,9 +72,23 @@ namespace DevReload.ViewModels
             PluginManager.PluginRegistered += OnPluginRegistered;
             PluginManager.PluginUnregistered += OnPluginUnregistered;
             PluginManager.PluginStateChanged += OnPluginStateChanged;
+            PluginManager.Activity.Changed += OnPluginActivityChanged;
 
             // The OARX tab projects a second, independent registry the same way.
             InitializeOarx();
+        }
+
+        private void OnPluginActivityChanged(string name)
+        {
+            if (!_dispatcher.CheckAccess())
+            {
+                _dispatcher.BeginInvoke(() => OnPluginActivityChanged(name));
+                return;
+            }
+
+            Plugins.FirstOrDefault(
+                    p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                ?.RefreshActivity();
         }
 
         // Load/reload/unload can be driven out-of-band — by the MCP tool surface
@@ -141,6 +155,7 @@ namespace DevReload.ViewModels
                 p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (vm != null)
             {
+                vm.StopActivityTimer();
                 vm.PropertyChanged -= OnPluginPropertyChanged;
                 Plugins.Remove(vm);
             }
@@ -150,7 +165,10 @@ namespace DevReload.ViewModels
         private void LoadFromConfig()
         {
             foreach (var item in Plugins)
+            {
+                item.StopActivityTimer();
                 item.PropertyChanged -= OnPluginPropertyChanged;
+            }
             Plugins.Clear();
 
             _config = PluginConfigLoader.Load() ?? new PluginConfig();
@@ -607,11 +625,38 @@ namespace DevReload.ViewModels
         public string Name => Entry.Name;
         public string CommandPrefix => (Entry.CommandPrefix ?? Entry.Name).ToUpperInvariant();
 
-        [ObservableProperty] private bool _isLoaded;
-        [ObservableProperty] private string _status = "Unloaded";
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(CanUnload))]
+        private bool _isLoaded;
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private string _status = "Unloaded";
         [ObservableProperty] private bool _loadOnStartup;
         [ObservableProperty] private string _selectedConfiguration = "Debug";
         [ObservableProperty] private WorktreeItem? _selectedWorktree;
+
+        // Off-thread build activity projected onto the card's non-blocking
+        // spinner and hover tooltip.
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(IsNotBusy))]
+        [NotifyPropertyChangedFor(nameof(CanUnload))]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private bool _isBusy;
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private bool _hasLastError;
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private string _activityPhase = "";
+        [ObservableProperty] private string _activityToolTip = "Unloaded";
+
+        public bool IsNotBusy => !IsBusy;
+        public bool CanUnload => IsLoaded && !IsBusy;
+        public string DisplayStatus => IsBusy && !string.IsNullOrEmpty(ActivityPhase)
+            ? ActivityPhase
+            : (HasLastError ? $"{Status} · build failed" : Status);
+
+        private DispatcherTimer? _activityTimer;
 
         // Open-state for the two card flyouts. Both the toggle button and its
         // popup bind here (TwoWay), so the picker/build commands can close the
@@ -640,6 +685,7 @@ namespace DevReload.ViewModels
 
             RefreshSharedConfig();
             RefreshConfigurations();
+            RefreshActivity();
         }
 
         partial void OnLoadOnStartupChanged(bool value)
@@ -652,7 +698,7 @@ namespace DevReload.ViewModels
         // PluginStateChanged event (the same path the MCP tool surface uses),
         // so there's no explicit refresh here.
         [RelayCommand]
-        private void Reload() => PluginManager.DevReload(Name);
+        private Task ReloadAsync() => PluginManager.DevReloadAsync(Name);
 
         [RelayCommand]
         private void Unload() => PluginManager.Unload(Name);
@@ -667,19 +713,18 @@ namespace DevReload.ViewModels
             IsConfigPickerOpen = false;
         }
 
-        // "Build only" flyout: build the current selection without loading, so a
-        // freshly-selected worktree gets its DLLs and Shared can be configured.
-        // PluginManager.BuildOnly is the single shared entry point.
+        // "Build only" flyout: build the current selection off-thread without loading,
+        // so a freshly-selected worktree gets its DLLs and Shared can be configured.
         [RelayCommand]
-        private void BuildOnly()
+        private async Task BuildOnlyAsync()
         {
-            PluginManager.BuildOnly(Name);
+            IsBuildMenuOpen = false;
+            await PluginManager.BuildOnlyAsync(Name);
 
             // Build state isn't load state: the event-driven RefreshState won't
             // pick up that this build just produced the shared-assemblies config,
             // so refresh that decoration explicitly.
             RefreshSharedConfig();
-            IsBuildMenuOpen = false;
         }
 
         partial void OnSelectedConfigurationChanged(string value)
@@ -802,6 +847,50 @@ namespace DevReload.ViewModels
             IsLoaded = PluginManager.IsRegistered(Name) && PluginManager.IsLoaded(Name);
             Status = IsLoaded ? "Loaded" : "Unloaded";
             RefreshWorktrees();
+            RefreshActivity();
+        }
+
+        public void RefreshActivity()
+        {
+            var snap = PluginManager.Activity.Get(Name);
+            var now = DateTimeOffset.UtcNow;
+            if (snap == null)
+            {
+                IsBusy = false;
+                HasLastError = false;
+                ActivityPhase = "";
+                ActivityToolTip = Status;
+                StopActivityTimer();
+                return;
+            }
+
+            IsBusy = snap.IsBusy;
+            HasLastError = !snap.IsBusy && snap.LastSuccess == false;
+            ActivityPhase = snap.FormatPhaseDisplay(now);
+            ActivityToolTip = snap.FormatToolTip(now, Status);
+
+            if (snap.IsBusy)
+                StartActivityTimer();
+            else
+                StopActivityTimer();
+        }
+
+        private void StartActivityTimer()
+        {
+            if (_activityTimer != null) return;
+            _activityTimer = new DispatcherTimer(
+                TimeSpan.FromMilliseconds(500),
+                DispatcherPriority.Background,
+                (_, _) => RefreshActivity(),
+                _dispatcher);
+            _activityTimer.Start();
+        }
+
+        public void StopActivityTimer()
+        {
+            if (_activityTimer == null) return;
+            _activityTimer.Stop();
+            _activityTimer = null;
         }
 
         public void RefreshWorktrees()

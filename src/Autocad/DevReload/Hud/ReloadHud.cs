@@ -58,10 +58,10 @@ namespace DevReload.Hud
         /// "reloaded" or "build failed" without feeling like a wait.</summary>
         private const int HoldMs = 3000;
 
-        /// <summary>~25 fps: fast enough that the comet reads as motion, slow
-        /// enough that the forced display updates stay a rounding error next to
-        /// the compiler.</summary>
-        internal const int FrameMs = 40;
+        /// <summary>~12 fps: smooth enough that the comet reads as motion while
+        /// cutting synchronous UpdateScreen repaints by more than half on long
+        /// native builds.</summary>
+        internal const int FrameMs = 80;
 
         private readonly Action<string> _warn;
 
@@ -135,6 +135,15 @@ namespace DevReload.Hud
             if (!_shown && !_suspended) return;
             Hud.AddLine(text);
             Tick();
+        }
+
+        /// <summary>Append a line without triggering an immediate full-viewport
+        /// repaint. Used by <see cref="PumpedBuildRunner"/> to batch-ingest a burst
+        /// of compiler lines and repaint at most once per <see cref="FrameMs"/>.</summary>
+        public void LineBuffered(string text)
+        {
+            if (!_shown && !_suspended) return;
+            Hud.AddLine(text);
         }
 
         /// <summary>The transient lives in one document's graphics, so it comes out

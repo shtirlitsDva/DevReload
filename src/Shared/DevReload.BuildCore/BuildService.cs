@@ -68,14 +68,17 @@ namespace DevReload.Core
             Action<string>? progress,
             string? solutionDir = null,
             IBuildProcessRunner? runner = null,
-            IReadOnlyList<string>? extraProperties = null)
+            IReadOnlyList<string>? extraProperties = null,
+            string? preResolvedTargetPath = null)
         {
             string projectDir = Path.GetDirectoryName(csprojPath)!;
             string projectName = Path.GetFileNameWithoutExtension(csprojPath);
 
-            string? targetPath = QueryMsBuildProperty(
-                csprojPath, "TargetPath", buildConfiguration, platform, solutionDir,
-                extraProperties);
+            string? targetPath = !string.IsNullOrEmpty(preResolvedTargetPath)
+                ? preResolvedTargetPath
+                : QueryMsBuildProperty(
+                    csprojPath, "TargetPath", buildConfiguration, platform, solutionDir,
+                    extraProperties);
 
             if (string.IsNullOrEmpty(targetPath))
             {
@@ -96,7 +99,7 @@ namespace DevReload.Core
                 psi = new ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = $"build \"{csprojPath}\" -c {buildConfiguration}{platformArg}{ExtraPropsArg(extraProperties)}",
+                    Arguments = $"build \"{csprojPath}\" -c {buildConfiguration}{platformArg}{ExtraPropsArg(extraProperties)} -clp:PerformanceSummary",
                 };
             }
             else
@@ -119,7 +122,7 @@ namespace DevReload.Core
                 psi = new ProcessStartInfo
                 {
                     FileName = msbuild,
-                    Arguments = $"\"{csprojPath}\"{restore} -p:Configuration={buildConfiguration}{msbPlatform}{SolutionDirArg(solutionDir)}{ExtraPropsArg(extraProperties)} -v:m -nologo",
+                    Arguments = $"\"{csprojPath}\"{restore} -p:Configuration={buildConfiguration}{msbPlatform}{SolutionDirArg(solutionDir)}{ExtraPropsArg(extraProperties)} -v:m -nologo -clp:PerformanceSummary",
                 };
             }
 
@@ -195,15 +198,17 @@ namespace DevReload.Core
             Action<string>? progress,
             string? solutionDir = null,
             IBuildProcessRunner? runner = null,
-            IReadOnlyList<string>? extraProperties = null)
+            IReadOnlyList<string>? extraProperties = null,
+            IReadOnlyList<string>? preResolvedTargetPaths = null)
         {
             if (projectPaths.Count == 0)
                 throw new ArgumentException("A group build needs at least one project.", nameof(projectPaths));
 
             if (projectPaths.Count == 1)
             {
+                string? preTarget = preResolvedTargetPaths is { Count: 1 } ? preResolvedTargetPaths[0] : null;
                 var single = BuildProject(projectPaths[0], buildConfiguration, platform, progress,
-                    solutionDir, runner, extraProperties);
+                    solutionDir, runner, extraProperties, preTarget);
                 return new GroupBuildResult(single.Success, new[] { single.OutputPath },
                     single.Success ? Array.Empty<string>() : new[] { Path.GetFileName(projectPaths[0]) },
                     single.Warnings, single.Errors, single.Log);
@@ -222,14 +227,24 @@ namespace DevReload.Core
                 return Refused("A group build takes MSBuild.exe projects only; SDK-style: " +
                                string.Join(", ", sdkStyle) + ".");
 
-            var targets = new List<string>(projectPaths.Count);
-            foreach (string proj in projectPaths)
+            List<string> targets;
+            if (preResolvedTargetPaths != null
+                && preResolvedTargetPaths.Count == projectPaths.Count
+                && preResolvedTargetPaths.All(t => !string.IsNullOrEmpty(t)))
             {
-                string? target = QueryMsBuildProperty(
-                    proj, "TargetPath", buildConfiguration, platform, solutionDir, extraProperties);
-                if (string.IsNullOrEmpty(target))
-                    return Refused($"Failed to resolve output path for '{Path.GetFileNameWithoutExtension(proj)}'.");
-                targets.Add(target!);
+                targets = new List<string>(preResolvedTargetPaths);
+            }
+            else
+            {
+                var resolved = QueryMsBuildPropertyBatch(
+                    projectPaths, "TargetPath", buildConfiguration, platform, solutionDir, extraProperties);
+                targets = new List<string>(projectPaths.Count);
+                for (int i = 0; i < projectPaths.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(resolved[i]))
+                        return Refused($"Failed to resolve output path for '{Path.GetFileNameWithoutExtension(projectPaths[i])}'.");
+                    targets.Add(resolved[i]!);
+                }
             }
 
             string? msbuild = LocateFrameworkMsBuild();
@@ -247,7 +262,7 @@ namespace DevReload.Core
             {
                 FileName = msbuild,
                 Arguments = $"\"{traversal}\" -m -nr:false -p:Configuration={buildConfiguration}{platformArg}" +
-                            $"{SolutionDirArg(solutionDir)}{ExtraPropsArg(extraProperties)} -v:m -nologo",
+                            $"{SolutionDirArg(solutionDir)}{ExtraPropsArg(extraProperties)} -v:m -nologo -clp:PerformanceSummary",
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8,
@@ -626,56 +641,156 @@ namespace DevReload.Core
             }
         }
 
+        /// <summary>
+        /// Query the same MSBuild property across several projects in parallel,
+        /// preserving input order. Cuts N serial MSBuild cold starts down to one
+        /// wall-clock evaluation pass.
+        /// </summary>
+        public static string?[] QueryMsBuildPropertyBatch(
+            IReadOnlyList<string> projectPaths,
+            string propertyName,
+            string buildConfiguration,
+            string? platform,
+            string? solutionDir = null,
+            IReadOnlyList<string>? extraProperties = null)
+        {
+            var results = new string?[projectPaths.Count];
+            if (projectPaths.Count == 0) return results;
+            if (projectPaths.Count == 1)
+            {
+                results[0] = QueryMsBuildProperty(
+                    projectPaths[0], propertyName, buildConfiguration, platform, solutionDir, extraProperties);
+                return results;
+            }
+
+            // Resolve MSBuild path once on the caller thread before fanning out
+            // so concurrent threads don't race on _frameworkMsBuild resolution.
+            LocateFrameworkMsBuild();
+
+            System.Threading.Tasks.Parallel.For(0, projectPaths.Count, i =>
+            {
+                results[i] = QueryMsBuildProperty(
+                    projectPaths[i], propertyName, buildConfiguration, platform, solutionDir, extraProperties);
+            });
+            return results;
+        }
+
+        /// <summary>
+        /// Persist a build log (including MSBuild PerformanceSummary) to a rolling
+        /// log directory under <c>%LOCALAPPDATA%\DevReload\logs\</c> and prune old
+        /// files so slow builds stay diagnosable without unbounded disk growth.
+        /// Returns the written file path, or null on I/O failure.
+        /// </summary>
+        public static string? WriteBuildLog(string label, string log, string? header = null)
+        {
+            if (string.IsNullOrEmpty(log)) return null;
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "DevReload", "logs");
+                Directory.CreateDirectory(dir);
+
+                string safe = SanitizeFileName(label);
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string path = Path.Combine(dir, $"build-{safe}-{stamp}.log");
+
+                string content = string.IsNullOrEmpty(header)
+                    ? log
+                    : header + Environment.NewLine + new string('-', 72) + Environment.NewLine + log;
+                File.WriteAllText(path, content, Encoding.UTF8);
+
+                PruneOldLogs(dir, keepCount: 25);
+                return path;
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"BuildService.WriteBuildLog({label})", ex);
+                return null;
+            }
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            var invalid = Path.GetInvalidFileNameChars();
+            var sb = new StringBuilder(name.Length);
+            foreach (char c in name)
+                sb.Append(Array.IndexOf(invalid, c) >= 0 || c == ' ' ? '_' : c);
+            return sb.Length == 0 ? "build" : sb.ToString();
+        }
+
+        private static void PruneOldLogs(string dir, int keepCount)
+        {
+            try
+            {
+                var files = new DirectoryInfo(dir)
+                    .GetFiles("build-*.log")
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .Skip(keepCount);
+                foreach (var f in files)
+                    f.Delete();
+            }
+            catch
+            {
+                // Best-effort cleanup.
+            }
+        }
+
         private static string? _frameworkMsBuild;
         private static bool _frameworkMsBuildResolved;
+        private static readonly object _msBuildLocateGate = new object();
 
         private static string? LocateFrameworkMsBuild()
         {
             if (_frameworkMsBuildResolved) return _frameworkMsBuild;
-            _frameworkMsBuildResolved = true;
-
-            try
+            lock (_msBuildLocateGate)
             {
-                string vswhere = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-                    "Microsoft Visual Studio", "Installer", "vswhere.exe");
-                if (!File.Exists(vswhere)) return null;
+                if (_frameworkMsBuildResolved) return _frameworkMsBuild;
+                _frameworkMsBuildResolved = true;
 
-                // The 64-bit MSBuild (Bin\amd64), never the 32-bit one in Bin\.
-                // A C++ build records which compiler host built it (32-bit:
-                // HostX86, VCToolArchitecture=Native32Bit; 64-bit: HostX64,
-                // Native64Bit), and a build by the other MSBuild recompiles the
-                // whole project - so DevReload and every shell building the same
-                // tree must run the same one, and the shells run the PATH one,
-                // which is amd64. No fallback to the 32-bit exe.
-                var psi = new ProcessStartInfo
+                try
                 {
-                    FileName = vswhere,
-                    Arguments = "-latest -products * -requires Microsoft.Component.MSBuild " +
-                                "-find MSBuild\\**\\Bin\\amd64\\MSBuild.exe",
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                };
-                using var proc = Process.Start(psi);
-                if (proc == null) return null;
-                string output = proc.StandardOutput.ReadToEnd();
-                proc.WaitForExit();
-                _frameworkMsBuild = output
-                    .Split('\n')
-                    .Select(l => l.Trim())
-                    .FirstOrDefault(l => l.Length > 0 && File.Exists(l));
+                    string vswhere = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                        "Microsoft Visual Studio", "Installer", "vswhere.exe");
+                    if (!File.Exists(vswhere)) return null;
+
+                    // The 64-bit MSBuild (Bin\amd64), never the 32-bit one in Bin\.
+                    // A C++ build records which compiler host built it (32-bit:
+                    // HostX86, VCToolArchitecture=Native32Bit; 64-bit: HostX64,
+                    // Native64Bit), and a build by the other MSBuild recompiles the
+                    // whole project - so DevReload and every shell building the same
+                    // tree must run the same one, and the shells run the PATH one,
+                    // which is amd64. No fallback to the 32-bit exe.
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = vswhere,
+                        Arguments = "-latest -products * -requires Microsoft.Component.MSBuild " +
+                                    "-find MSBuild\\**\\Bin\\amd64\\MSBuild.exe",
+                        RedirectStandardOutput = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    };
+                    using var proc = Process.Start(psi);
+                    if (proc == null) return null;
+                    string output = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit();
+                    _frameworkMsBuild = output
+                        .Split('\n')
+                        .Select(l => l.Trim())
+                        .FirstOrDefault(l => l.Length > 0 && File.Exists(l));
+                }
+                catch (Exception ex)
+                {
+                    // Category B - report, do not rethrow. No vswhere means no
+                    // full-framework MSBuild, which the caller already reports as
+                    // "install VS Build Tools" — but only the log can say whether
+                    // vswhere was missing or failed.
+                    DevReloadDiagnostics.Report("BuildService.LocateFrameworkMsBuild", ex);
+                    _frameworkMsBuild = null;
+                }
+                return _frameworkMsBuild;
             }
-            catch (Exception ex)
-            {
-                // Category B - report, do not rethrow. No vswhere means no
-                // full-framework MSBuild, which the caller already reports as
-                // "install VS Build Tools" — but only the log can say whether
-                // vswhere was missing or failed.
-                DevReloadDiagnostics.Report("BuildService.LocateFrameworkMsBuild", ex);
-                _frameworkMsBuild = null;
-            }
-            return _frameworkMsBuild;
         }
 
         private static (int Warnings, int Errors) ParseBuildSummary(string log)

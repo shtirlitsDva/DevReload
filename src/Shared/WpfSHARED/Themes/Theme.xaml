@@ -250,6 +250,88 @@
         </Style.Triggers>
     </Style>
 
+    <!-- Status dot for cards with off-thread build activity: hides while the
+         spinner is running, and shows a red halo when the last build failed. -->
+    <Style x:Key="ActivityStatusDot" TargetType="Ellipse" BasedOn="{StaticResource StatusDot}">
+        <Setter Property="StrokeThickness" Value="0"/>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding HasLastError}" Value="True">
+                <Setter Property="Stroke" Value="{StaticResource DangerBrush}"/>
+                <Setter Property="StrokeThickness" Value="1.5"/>
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                <Setter Property="Visibility" Value="Collapsed"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- Non-blocking animated spinner shown while a build/reload runs off-thread.
+         Animation starts only while visible and stops immediately when collapsed,
+         so idle cards consume zero CPU. -->
+    <Style x:Key="ActivitySpinner" TargetType="Control">
+        <Setter Property="Width" Value="14"/>
+        <Setter Property="Height" Value="14"/>
+        <Setter Property="HorizontalAlignment" Value="Center"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="IsHitTestVisible" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Control">
+                    <Grid Width="14" Height="14">
+                        <Ellipse Width="12" Height="12"
+                                 Stroke="{StaticResource InputBorderBrush}"
+                                 StrokeThickness="2"
+                                 Opacity="0.45"/>
+                        <Path x:Name="Arc"
+                              Width="12" Height="12"
+                              Data="M 6,1 A 5,5 0 0 1 11,6"
+                              Stroke="{StaticResource AccentBrush}"
+                              StrokeThickness="2"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              RenderTransformOrigin="0.5,0.5">
+                            <Path.RenderTransform>
+                                <RotateTransform x:Name="SpinTransform" Angle="0"/>
+                            </Path.RenderTransform>
+                        </Path>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsVisible" Value="True">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard x:Name="SpinStoryboard">
+                                    <Storyboard RepeatBehavior="Forever">
+                                        <DoubleAnimation Storyboard.TargetName="SpinTransform"
+                                                         Storyboard.TargetProperty="Angle"
+                                                         From="0" To="360"
+                                                         Duration="0:0:0.85"/>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <StopStoryboard BeginStoryboardName="SpinStoryboard"/>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Status caption that highlights active off-thread progress or a failure. -->
+    <Style x:Key="ActivityStatusText" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{StaticResource MutedBrush}"/>
+        <Setter Property="FontSize" Value="11"/>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding HasLastError}" Value="True">
+                <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsBusy}" Value="True">
+                <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
     <!-- ── TextBox ─────────────────────────────────────────────────── -->
     <Style TargetType="TextBox">
         <Setter Property="Background" Value="{StaticResource SurfaceBrush}"/>
@@ -333,13 +415,16 @@
                                       Focusable="False"
                                       IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
                                       ClickMode="Press"/>
-                        <ContentPresenter x:Name="ContentSite"
-                                          IsHitTestVisible="False"
-                                          Content="{TemplateBinding SelectionBoxItem}"
-                                          ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
-                                          Margin="6,2,24,2"
-                                          VerticalAlignment="Center"
-                                          HorizontalAlignment="Left"/>
+                        <Border Margin="6,2,22,2"
+                                ClipToBounds="True"
+                                IsHitTestVisible="False"
+                                VerticalAlignment="Center">
+                            <ContentPresenter x:Name="ContentSite"
+                                              Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Left"/>
+                        </Border>
                         <Popup x:Name="Popup"
                                Placement="Bottom"
                                IsOpen="{TemplateBinding IsDropDownOpen}"

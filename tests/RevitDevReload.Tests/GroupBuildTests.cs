@@ -72,6 +72,70 @@ namespace RevitDevReload.Tests
                 BuildService.BuildProjects(Array.Empty<string>(), "Debug", "x64", null));
         }
 
+        [Fact]
+        public void QueryMsBuildPropertyBatch_empty_list_returns_empty_array()
+        {
+            var result = BuildService.QueryMsBuildPropertyBatch(
+                Array.Empty<string>(), "TargetPath", "Debug", "x64");
+            Assert.Empty(result);
+        }
+
+        [Fact]
+        public void BuildProjects_uses_preResolvedTargetPaths_and_passes_PerformanceSummary()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "DevReloadTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string projA = Path.Combine(tempDir, "A.vcxproj");
+                string projB = Path.Combine(tempDir, "B.vcxproj");
+                string outA = Path.Combine(tempDir, "A.dbx");
+                string outB = Path.Combine(tempDir, "B.arx");
+                File.WriteAllText(projA, "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"/>");
+                File.WriteAllText(projB, "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\"/>");
+                File.WriteAllText(outA, "stub");
+                File.WriteAllText(outB, "stub");
+
+                string? capturedArgs = null;
+                var runner = new StubRunner(psi =>
+                {
+                    capturedArgs = psi.Arguments;
+                    return (0, new[] { "    0 Warning(s)", "    0 Error(s)" });
+                });
+
+                var result = BuildService.BuildProjects(
+                    new[] { projA, projB }, "Debug", "x64", null,
+                    solutionDir: tempDir, runner: runner,
+                    preResolvedTargetPaths: new[] { outA, outB });
+
+                // If VS Build Tools aren't installed on a CI host, skip gracefully.
+                if (!result.Success && result.Log.Contains("No MSBuild.exe was found"))
+                    return;
+
+                Assert.True(result.Success, result.Log);
+                Assert.NotNull(capturedArgs);
+                Assert.Contains("-clp:PerformanceSummary", capturedArgs!);
+                Assert.Equal(new string?[] { outA, outB }, result.OutputPaths);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private sealed class StubRunner : IBuildProcessRunner
+        {
+            private readonly Func<System.Diagnostics.ProcessStartInfo, (int ExitCode, string[] Lines)> _fn;
+            public StubRunner(Func<System.Diagnostics.ProcessStartInfo, (int, string[])> fn) => _fn = fn;
+
+            public int Run(System.Diagnostics.ProcessStartInfo startInfo, Action<string> onLine)
+            {
+                var (code, lines) = _fn(startInfo);
+                foreach (var l in lines) onLine(l);
+                return code;
+            }
+        }
+
         // End to end against real native projects, off by default: set
         // DEVRELOAD_GROUP_E2E to "<solutionDir>|<proj1>;<proj2>" to run it. Builds
         // for real, so it belongs to a manual verification, not the CI loop.

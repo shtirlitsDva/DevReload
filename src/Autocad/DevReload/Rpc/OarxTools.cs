@@ -4,6 +4,8 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Threading;
+using System.Threading.Tasks;
 
 using Acad.Rpc.Core;
 
@@ -51,18 +53,20 @@ namespace DevReload.Rpc
 
         // ── Lifecycle ────────────────────────────────────────────────
 
-        [AcadRpcTool(Effect = ToolEffect.Destructive), RunOnAcadMainThread,
-         Description("The OARX dev loop: unload the whole group, prove every module output is writable, rebuild from the ACTIVE profile's folder, load again in order. Equivalent to the generated {PREFIX}DEV command. BLOCKS for the length of the compile. Before anything unloads, every module is asked through its optional DevReloadMayUnload_v1 export whether it may unload now; one no and nothing is unloaded and the message carries the module's own sentence. If the build fails the group is left UNLOADED (a loaded module locks its file, so it must come out before the linker can write it) and the response carries the build log. On BricsCAD, which will not unload a module while a drawing holds its objects, every named drawing is closed before the unload and reopened after the load (the active one made active again); an unnamed drawing with no unsaved changes stays open, and a blank one is added if none does.")]
-        public static OarxActionResult Reload(
+        [AcadRpcTool(Effect = ToolEffect.Destructive),
+         Description("The OARX dev loop: unload the whole group, prove every module output is writable, rebuild off-thread from the ACTIVE profile's folder, then load again in order. Equivalent to the generated {PREFIX}DEV command. Compiles off the CAD main thread so the host stays responsive during the build; awaits completion before returning. Before anything unloads, every module is asked through its optional DevReloadMayUnload_v1 export whether it may unload now; one no and nothing is unloaded and the message carries the module's own sentence. If the build fails the group is left UNLOADED (a loaded module locks its file, so it must come out before the linker can write it) and the response carries the build log. On BricsCAD, which will not unload a module while a drawing holds its objects, every named drawing is closed before the unload and reopened after the load (the active one made active again); an unnamed drawing with no unsaved changes stays open, and a blank one is added if none does.")]
+        public static Task<OarxActionResult> Reload(
             [Description("Registered OARX group name as in plugins.json (e.g. \"NdhPipeline\")")] string name,
-            [Description(ModifiedDrawingsHelp)] string modifiedDrawings = "refuse") =>
-            OarxManager.Reload(name, null, ParseModifiedDrawings(modifiedDrawings));
+            [Description(ModifiedDrawingsHelp)] string modifiedDrawings = "refuse",
+            CancellationToken ct = default) =>
+            OarxManager.ReloadAsync(name, ParseModifiedDrawings(modifiedDrawings), ct);
 
-        [AcadRpcTool(Effect = ToolEffect.Additive, Idempotent = true), RunOnAcadMainThread,
-         Description("Load the group from its ACTIVE profile as it currently sits on disk, in registration order, building only the modules whose output is missing. Equivalent to the generated {PREFIX}LOAD command. No-op if the group is already fully loaded.")]
-        public static OarxActionResult LoadPlugin(
-            [Description("Registered OARX group name")] string name) =>
-            OarxManager.Load(name);
+        [AcadRpcTool(Effect = ToolEffect.Additive, Idempotent = true),
+         Description("Load the group from its ACTIVE profile as it currently sits on disk, in registration order, building off-thread only the modules whose output is missing. Equivalent to the generated {PREFIX}LOAD command. No-op if the group is already fully loaded.")]
+        public static Task<OarxActionResult> LoadPlugin(
+            [Description("Registered OARX group name")] string name,
+            CancellationToken ct = default) =>
+            OarxManager.LoadAsync(name, ct);
 
         [AcadRpcTool(Effect = ToolEffect.Destructive, Idempotent = true), RunOnAcadMainThread,
          Description("Unload every module in the group, walking the registration order BACKWARDS (the .arx comes out before the .dbx whose classes it uses). Equivalent to the generated {PREFIX}UNLOAD command. No-op if nothing is loaded. Every module is asked first through its optional DevReloadMayUnload_v1 export; one no and nothing is unloaded. On BricsCAD every named drawing is closed first and NOT reopened (with the module gone it would show only stand-ins); the response names them.")]

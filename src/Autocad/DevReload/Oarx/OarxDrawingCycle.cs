@@ -173,6 +173,16 @@ namespace DevReload.Oarx
             var docs = Application.DocumentManager;
             foreach (string path in _closed)
             {
+                // During an off-thread build the host stays interactive, so the
+                // user may have manually reopened one of the drawings already.
+                bool alreadyOpen = docs.Cast<Document>().Any(
+                    d => string.Equals(d.Name, path, StringComparison.OrdinalIgnoreCase));
+                if (alreadyOpen)
+                {
+                    ui.Line($"already open {path}");
+                    continue;
+                }
+
                 try
                 {
                     docs.Open(path, false);

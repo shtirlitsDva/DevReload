@@ -16,21 +16,22 @@
     <DockPanel>
         <!-- ── Bottom toolbar ────────────────────────────────── -->
         <Border DockPanel.Dock="Bottom" Style="{StaticResource ToolbarBar}">
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <WrapPanel HorizontalAlignment="Right" Margin="0,0,-8,-4">
                 <Button Style="{StaticResource SurfaceBtn}"
                         Content="Settings"
                         Command="{Binding SettingsCommand}"
-                        Margin="0,0,8,0"
+                        Margin="0,0,8,4"
                         ToolTip="Configure NSLOAD CSV path"/>
                 <Button Style="{StaticResource AccentBtn}"
                         Content="+ Add Plugin"
                         Command="{Binding ShowAddPluginCommand}"
-                        Margin="0,0,8,0"/>
+                        Margin="0,0,8,4"/>
                 <Button Style="{StaticResource SurfaceBtn}"
                         Content="Reload Config"
                         Command="{Binding ReloadConfigCommand}"
+                        Margin="0,0,8,4"
                         ToolTip="Re-read plugins.json and resync both registries"/>
-            </StackPanel>
+            </WrapPanel>
         </Border>
 
         <!-- ── Add Plugin form (collapsed by default) ────────── -->
@@ -69,7 +70,8 @@
         </Border>
 
         <!-- ── Main content ──────────────────────────────────── -->
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
             <Grid>
                 <!-- Empty state -->
                 <StackPanel Style="{StaticResource EmptyStatePanel}"
@@ -81,6 +83,8 @@
                                Margin="0,0,0,12"/>
                     <TextBlock Text="Click 'Add Plugin' below to get started."
                                Style="{StaticResource Hint}"
+                               TextWrapping="Wrap"
+                               TextAlignment="Center"
                                HorizontalAlignment="Center"/>
                 </StackPanel>
 
@@ -91,77 +95,86 @@
                     <ItemsControl.ItemTemplate>
                         <DataTemplate DataType="{x:Type vm:PluginItemViewModel}">
                             <Border Style="{StaticResource PluginCard}" Margin="0,0,0,6">
-                                <Grid>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
+                                <StackPanel>
+                                    <!-- Row 0: Status dot / non-blocking spinner + Always-visible App Title + Remove -->
+                                    <Grid Margin="0,0,0,3">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
 
-                                    <!-- Row 0: Name + status + worktree + remove -->
-                                    <DockPanel Grid.Row="0" Margin="0,0,0,6">
-                                        <!-- Remove button -->
-                                        <Button DockPanel.Dock="Right"
+                                        <Grid Grid.Column="0"
+                                              Width="16" Height="16"
+                                              Margin="0,1,6,0"
+                                              VerticalAlignment="Top"
+                                              Background="Transparent"
+                                              ToolTip="{Binding ActivityToolTip}"
+                                              ToolTipService.InitialShowDelay="120"
+                                              ToolTipService.ShowDuration="30000">
+                                            <Ellipse Style="{StaticResource ActivityStatusDot}"
+                                                     Width="10" Height="10"
+                                                     HorizontalAlignment="Center"
+                                                     VerticalAlignment="Center"/>
+                                            <Control Style="{StaticResource ActivitySpinner}"
+                                                     Visibility="{Binding IsBusy, Converter={StaticResource BoolToVis}}"/>
+                                        </Grid>
+
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding Name}"
+                                                   Style="{StaticResource PluginName}"
+                                                   TextWrapping="Wrap"
+                                                   VerticalAlignment="Center"
+                                                   ToolTip="{Binding ActivityToolTip}"
+                                                   ToolTipService.InitialShowDelay="200"
+                                                   ToolTipService.ShowDuration="30000"/>
+
+                                        <Button Grid.Column="2"
                                                 Style="{StaticResource IconDangerBtn}"
                                                 Content="X"
+                                                Margin="6,0,0,0"
+                                                VerticalAlignment="Top"
+                                                IsEnabled="{Binding IsNotBusy}"
                                                 Command="{Binding DataContext.RemovePluginCommand,
                                                     RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                 CommandParameter="{Binding Name}"
                                                 ToolTip="Remove plugin"/>
+                                    </Grid>
 
-                                        <!-- Worktree selector -->
-                                        <ComboBox DockPanel.Dock="Right"
-                                                  Style="{StaticResource WorktreeCombo}"
-                                                  ItemsSource="{Binding Worktrees}"
-                                                  SelectedItem="{Binding SelectedWorktree}"
-                                                  DropDownOpened="WorktreeComboBox_DropDownOpened"
-                                                  Margin="8,0,4,0"
-                                                  MinWidth="80"
-                                                  VerticalAlignment="Center"
-                                                  ToolTip="Select worktree to build from"/>
+                                    <!-- Row 1: Prefix + live status / build phase (wraps on narrow widths) -->
+                                    <WrapPanel Margin="22,0,0,6"
+                                               Background="Transparent"
+                                               ToolTip="{Binding ActivityToolTip}"
+                                               ToolTipService.InitialShowDelay="120"
+                                               ToolTipService.ShowDuration="30000">
+                                        <TextBlock Style="{StaticResource Caption}"
+                                                   Margin="0,0,8,0">
+                                            <Run Text="["/><Run Text="{Binding CommandPrefix, Mode=OneWay}"/><Run Text="]"/>
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding DisplayStatus}"
+                                                   Style="{StaticResource ActivityStatusText}"
+                                                   TextWrapping="Wrap"/>
+                                    </WrapPanel>
 
-                                        <!-- Status circle -->
-                                        <Ellipse DockPanel.Dock="Left"
-                                                 Style="{StaticResource StatusDot}"
-                                                 Width="10" Height="10"
-                                                 Margin="0,0,8,0"
-                                                 VerticalAlignment="Center"/>
+                                    <!-- Row 2: Worktree selector on its own full-width row so it never covers the title -->
+                                    <ComboBox Style="{StaticResource WorktreeCombo}"
+                                              ItemsSource="{Binding Worktrees}"
+                                              SelectedItem="{Binding SelectedWorktree}"
+                                              DropDownOpened="WorktreeComboBox_DropDownOpened"
+                                              IsEnabled="{Binding IsNotBusy}"
+                                              HorizontalAlignment="Stretch"
+                                              Margin="0,0,0,6"
+                                              ToolTip="Select worktree to build from"/>
 
-                                        <!-- Name + prefix + status -->
-                                        <StackPanel Orientation="Horizontal"
-                                                    VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Name}"
-                                                       Style="{StaticResource PluginName}"/>
-                                            <TextBlock Style="{StaticResource Caption}"
-                                                       Margin="8,0,0,0"
-                                                       VerticalAlignment="Center">
-                                                <Run Text="["/><Run Text="{Binding CommandPrefix, Mode=OneWay}"/><Run Text="]"/>
-                                            </TextBlock>
-                                            <TextBlock Text="{Binding Status}"
-                                                       Style="{StaticResource Caption}"
-                                                       Margin="8,0,0,0"
-                                                       VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                    </DockPanel>
-
-                                    <!-- Row 1: Actions -->
-                                    <DockPanel Grid.Row="1">
-                                        <!-- Load on Startup checkbox -->
-                                        <CheckBox DockPanel.Dock="Right"
-                                                  Style="{StaticResource SmallCheckBox}"
-                                                  Content="Auto-load"
-                                                  IsChecked="{Binding LoadOnStartup}"
-                                                  VerticalAlignment="Center"
-                                                  Margin="8,0,0,0"/>
-
-                                        <!-- Action buttons -->
-                                        <StackPanel Orientation="Horizontal">
-                                            <!-- Build config dropdown: shows the current configuration;
-                                                 click opens a popup listing every config the project declares -->
+                                    <!-- Row 3: Fluent wrapping actions + Auto-load (expands card height cleanly) -->
+                                    <WrapPanel Margin="0,0,-4,-4">
+                                        <!-- Build config dropdown -->
+                                        <Grid Margin="0,0,4,4">
                                             <ToggleButton x:Name="ConfigDrop"
                                                           Style="{StaticResource BuildConfigDropToggle}"
                                                           Content="{Binding SelectedConfiguration}"
                                                           IsChecked="{Binding IsConfigPickerOpen, Mode=TwoWay}"
-                                                          Margin="0,0,4,0"
+                                                          IsEnabled="{Binding IsNotBusy}"
                                                           ToolTip="Build configuration (click to choose from the project's configurations)"/>
                                             <Popup PlacementTarget="{Binding ElementName=ConfigDrop}"
                                                    Placement="Bottom" StaysOpen="False"
@@ -184,55 +197,64 @@
                                                     </ItemsControl>
                                                 </Border>
                                             </Popup>
+                                        </Grid>
 
-                                            <!-- Reload split-button: click = Reload (build+load);
-                                                 ▾ flyout = Build only (build, no load) -->
-                                            <Border Style="{StaticResource SplitBar}" Margin="0,0,4,0">
-                                                <StackPanel Orientation="Horizontal">
-                                                    <Button Style="{StaticResource SplitMainBtn}"
-                                                            Content="Reload"
-                                                            Command="{Binding ReloadCommand}"
-                                                            ToolTip="Build and reload the plugin"/>
-                                                    <ToggleButton x:Name="ReloadFlyout"
-                                                                  Style="{StaticResource SplitArrowToggle}"
-                                                                  Content="▾"
-                                                                  IsChecked="{Binding IsBuildMenuOpen, Mode=TwoWay}"
-                                                                  ToolTip="More build actions"/>
-                                                    <Popup PlacementTarget="{Binding ElementName=ReloadFlyout}"
-                                                           Placement="Bottom" StaysOpen="False"
-                                                           AllowsTransparency="True"
-                                                           IsOpen="{Binding IsBuildMenuOpen, Mode=TwoWay}">
-                                                        <Border Style="{StaticResource FlyoutPanel}" Margin="0,2,0,0">
-                                                            <Button Style="{StaticResource RowSurfaceBtn}"
-                                                                    Content="Build only"
-                                                                    Command="{Binding BuildOnlyCommand}"
-                                                                    ToolTip="Build without loading — produces the DLLs so Shared can be configured for this branch"/>
-                                                        </Border>
-                                                    </Popup>
-                                                </StackPanel>
-                                            </Border>
+                                        <!-- Reload split-button -->
+                                        <Border Style="{StaticResource SplitBar}" Margin="0,0,4,4">
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button Style="{StaticResource SplitMainBtn}"
+                                                        Content="Reload"
+                                                        Command="{Binding ReloadCommand}"
+                                                        IsEnabled="{Binding IsNotBusy}"
+                                                        ToolTip="Build off-thread and reload the plugin"/>
+                                                <ToggleButton x:Name="ReloadFlyout"
+                                                              Style="{StaticResource SplitArrowToggle}"
+                                                              Content="▾"
+                                                              IsChecked="{Binding IsBuildMenuOpen, Mode=TwoWay}"
+                                                              IsEnabled="{Binding IsNotBusy}"
+                                                              ToolTip="More build actions"/>
+                                                <Popup PlacementTarget="{Binding ElementName=ReloadFlyout}"
+                                                       Placement="Bottom" StaysOpen="False"
+                                                       AllowsTransparency="True"
+                                                       IsOpen="{Binding IsBuildMenuOpen, Mode=TwoWay}">
+                                                    <Border Style="{StaticResource FlyoutPanel}" Margin="0,2,0,0">
+                                                        <Button Style="{StaticResource RowSurfaceBtn}"
+                                                                Content="Build only"
+                                                                Command="{Binding BuildOnlyCommand}"
+                                                                ToolTip="Build off-thread without loading — produces the DLLs so Shared can be configured for this branch"/>
+                                                    </Border>
+                                                </Popup>
+                                            </StackPanel>
+                                        </Border>
 
-                                            <Button Style="{StaticResource RowDangerBtn}"
-                                                    Content="Unload"
-                                                    Margin="0,0,4,0"
-                                                    Command="{Binding UnloadCommand}"
-                                                    IsEnabled="{Binding IsLoaded}"/>
-                                            <Button Style="{StaticResource SharedBtn}"
-                                                    Content="Shared"
-                                                    Margin="0,0,4,0"
-                                                    Command="{Binding DataContext.SharedAssembliesCommand,
-                                                        RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                    CommandParameter="{Binding Name}"
-                                                    ToolTip="Configure shared assemblies for WPF XAML (green = config present for this branch/build)"/>
-                                            <Button Style="{StaticResource RowSurfaceBtn}"
-                                                    Content="Push"
-                                                    Command="{Binding DataContext.PushToProductionCommand,
-                                                        RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                    CommandParameter="{Binding Name}"
-                                                    ToolTip="Push SharedAssemblies config to production"/>
-                                        </StackPanel>
-                                    </DockPanel>
-                                </Grid>
+                                        <Button Style="{StaticResource RowDangerBtn}"
+                                                Content="Unload"
+                                                Margin="0,0,4,4"
+                                                Command="{Binding UnloadCommand}"
+                                                IsEnabled="{Binding CanUnload}"/>
+                                        <Button Style="{StaticResource SharedBtn}"
+                                                Content="Shared"
+                                                Margin="0,0,4,4"
+                                                IsEnabled="{Binding IsNotBusy}"
+                                                Command="{Binding DataContext.SharedAssembliesCommand,
+                                                    RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                CommandParameter="{Binding Name}"
+                                                ToolTip="Configure shared assemblies for WPF XAML (green = config present for this branch/build)"/>
+                                        <Button Style="{StaticResource RowSurfaceBtn}"
+                                                Content="Push"
+                                                Margin="0,0,4,4"
+                                                IsEnabled="{Binding IsNotBusy}"
+                                                Command="{Binding DataContext.PushToProductionCommand,
+                                                    RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                CommandParameter="{Binding Name}"
+                                                ToolTip="Push SharedAssemblies config to production"/>
+                                        <CheckBox Style="{StaticResource SmallCheckBox}"
+                                                  Content="Auto-load"
+                                                  IsChecked="{Binding LoadOnStartup}"
+                                                  VerticalAlignment="Center"
+                                                  Margin="4,0,4,4"/>
+                                    </WrapPanel>
+                                </StackPanel>
                             </Border>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>

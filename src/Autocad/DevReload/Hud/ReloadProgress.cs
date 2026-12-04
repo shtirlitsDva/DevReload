@@ -80,6 +80,11 @@ namespace DevReload.Hud
         void Begin(string title, ReloadCycle cycle);
         void Step(ReloadStep step);
         void Line(string text);
+        /// <summary>Append a build-stream line without forcing an immediate repaint.
+        /// Sinks that repaint synchronously (the transient HUD) override this so a
+        /// burst of compiler output triggers one repaint per frame instead of one
+        /// per line.</summary>
+        void LineBuffered(string text) => Line(text);
         void Finish(string verdict, bool ok);
 
         /// <summary>The cycle is about to close or open drawings. A sink that draws
@@ -131,6 +136,7 @@ namespace DevReload.Hud
         public void Begin(string t, ReloadCycle c) { foreach (var s in _sinks) Safe(() => s.Begin(t, c)); }
         public void Step(ReloadStep step) { foreach (var s in _sinks) Safe(() => s.Step(step)); }
         public void Line(string text) { foreach (var s in _sinks) Safe(() => s.Line(text)); }
+        public void LineBuffered(string text) { foreach (var s in _sinks) Safe(() => s.LineBuffered(text)); }
         public void Finish(string v, bool ok) { foreach (var s in _sinks) Safe(() => s.Finish(v, ok)); }
         public void LeavingDocument() { foreach (var s in _sinks) Safe(s.LeavingDocument); }
         public void EnteredDocument() { foreach (var s in _sinks) Safe(s.EnteredDocument); }

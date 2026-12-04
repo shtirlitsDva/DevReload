@@ -96,8 +96,14 @@ namespace DevReload.ViewModels
             }
         }
 
-        [ObservableProperty] private bool _isLoaded;
-        [ObservableProperty] private string _status = "Unloaded";
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(CanUnload))]
+        [NotifyPropertyChangedFor(nameof(PrimaryActionLabel))]
+        [NotifyPropertyChangedFor(nameof(PrimaryActionToolTip))]
+        private bool _isLoaded;
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private string _status = "Unloaded";
         [ObservableProperty] private string _modules = "";
         [ObservableProperty] private bool _loadOnStartup;
         [ObservableProperty] private string _selectedConfiguration = "Debug";
@@ -105,6 +111,39 @@ namespace DevReload.ViewModels
 
         [ObservableProperty] private bool _isConfigPickerOpen;
         [ObservableProperty] private bool _isBuildMenuOpen;
+
+        // Sidelined build ready to load: shown as a green callout on the card
+        // so the user can save their drawing at their convenience and swap in ~2s.
+        [ObservableProperty] private bool _hasReadyBuild;
+        [ObservableProperty] private string _readyBuildText = "";
+        [ObservableProperty] private string _readyBuildToolTip = "";
+
+        // Off-thread build activity projected onto the card's non-blocking
+        // spinner and hover tooltip.
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(IsNotBusy))]
+        [NotifyPropertyChangedFor(nameof(CanUnload))]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private bool _isBusy;
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private bool _hasLastError;
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(DisplayStatus))]
+        private string _activityPhase = "";
+        [ObservableProperty] private string _activityToolTip = "Unloaded";
+
+        public bool IsNotBusy => !IsBusy;
+        public bool CanUnload => IsLoaded && !IsBusy;
+        public string PrimaryActionLabel => IsLoaded ? "Build" : "Reload";
+        public string PrimaryActionToolTip => IsLoaded
+            ? "Build a new version off-thread while drawings stay open — notifies you when ready to save & load"
+            : "Build off-thread and load the whole group";
+        public string DisplayStatus => IsBusy && !string.IsNullOrEmpty(ActivityPhase)
+            ? ActivityPhase
+            : (HasLastError ? $"{Status} · build failed" : Status);
+
+        private DispatcherTimer? _activityTimer;
 
         public ObservableCollection<string> AvailableConfigurations { get; } = new();
         public ObservableCollection<OarxProfileChoice> Profiles { get; } = new();
@@ -116,28 +155,57 @@ namespace DevReload.ViewModels
             _selectedConfiguration = entry.BuildConfiguration;
             RefreshProfiles();
             RefreshConfigurations();
+            RefreshActivity();
         }
 
         // ── Lifecycle ────────────────────────────────────────────────
         //
         // Straight to OarxManager — the card is a view of the OARX registry, the
-        // same way the .NET card is a view of PluginManager's. The refresh comes
-        // back through OarxManager.StateChanged, so no explicit refresh here.
+        // same way the .NET card is a view of PluginManager's. Builds run off
+        // CAD's main thread so the host stays responsive while the card spins.
+
+        /// <summary>When loaded: build off-thread while keeping drawings open and
+        /// notify when ready to load. When unloaded: build off-thread and load.</summary>
+        [RelayCommand]
+        private Task ReloadAsync() => IsLoaded
+            ? OarxManager.StageBuildAsync(Name)
+            : OarxManager.ReloadAsync(Name);
 
         [RelayCommand]
-        private void Reload() => OarxManager.Reload(Name);
+        private async Task ApplyReadyBuildAsync()
+        {
+            Views.BuildToastWindow.DismissFor(Name);
+            var res = await OarxManager.ApplyReadyBuildAsync(Name);
+            if (!res.Success)
+            {
+                System.Windows.MessageBox.Show(
+                    res.Message, $"{Name} — Apply & Load",
+                    System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+            }
+        }
+
+        [RelayCommand]
+        private void DismissReadyBuild()
+        {
+            Views.BuildToastWindow.DismissFor(Name);
+            OarxManager.ClearReadyBuild(Name);
+        }
 
         [RelayCommand]
         private void Unload() => OarxManager.Unload(Name);
 
         [RelayCommand]
-        private void Load() => OarxManager.Load(Name);
+        private async Task LoadAsync()
+        {
+            IsBuildMenuOpen = false;
+            await OarxManager.LoadAsync(Name);
+        }
 
         [RelayCommand]
-        private void BuildOnly()
+        private async Task BuildOnlyAsync()
         {
-            OarxManager.BuildOnly(Name);
             IsBuildMenuOpen = false;
+            await OarxManager.StageBuildAsync(Name);
         }
 
         // ── Settings ─────────────────────────────────────────────────
@@ -227,8 +295,59 @@ namespace DevReload.ViewModels
             OnPropertyChanged(nameof(HasCompanions));
             OnPropertyChanged(nameof(CompanionsToolTip));
 
+            var ready = OarxManager.GetReadyBuild(Name);
+            HasReadyBuild = ready != null;
+            ReadyBuildText = ready != null ? $"Ready to load ({ready.Summary})" : "";
+            ReadyBuildToolTip = ready != null
+                ? $"{ready.Summary}\nSave your drawing, then click Apply & Load to swap in the new build (~2s)."
+                : "";
+
             // Another folder's projects may declare other Configuration|Platform pairs.
             if (activeChanged) RefreshConfigurations();
+            RefreshActivity();
+        }
+
+        public void RefreshActivity()
+        {
+            var snap = OarxManager.Activity.Get(Name);
+            var now = DateTimeOffset.UtcNow;
+            if (snap == null)
+            {
+                IsBusy = false;
+                HasLastError = false;
+                ActivityPhase = "";
+                ActivityToolTip = Status;
+                StopActivityTimer();
+                return;
+            }
+
+            IsBusy = snap.IsBusy;
+            HasLastError = !snap.IsBusy && snap.LastSuccess == false;
+            ActivityPhase = snap.FormatPhaseDisplay(now);
+            ActivityToolTip = snap.FormatToolTip(now, Status);
+
+            if (snap.IsBusy)
+                StartActivityTimer();
+            else
+                StopActivityTimer();
+        }
+
+        private void StartActivityTimer()
+        {
+            if (_activityTimer != null) return;
+            _activityTimer = new DispatcherTimer(
+                TimeSpan.FromMilliseconds(500),
+                DispatcherPriority.Background,
+                (_, _) => RefreshActivity(),
+                _dispatcher);
+            _activityTimer.Start();
+        }
+
+        public void StopActivityTimer()
+        {
+            if (_activityTimer == null) return;
+            _activityTimer.Stop();
+            _activityTimer = null;
         }
 
         /// <summary>Rebuild the dropdown from the entry. Folder existence is

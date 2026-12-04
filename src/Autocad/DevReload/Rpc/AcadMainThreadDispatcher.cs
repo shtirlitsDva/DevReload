@@ -124,7 +124,24 @@ public sealed class AcadMainThreadDispatcher : IAcadMainThreadDispatcher, IDispo
     private const int Running = 1;
     private const int Done = 2;
 
+    public bool IsMainThread => NativeMethods.GetCurrentThreadId() == _mainThreadId;
+
     public Task<T> InvokeAsync<T>(Func<T> work, CancellationToken ct)
+        => EnqueueAsync(work, ct, dropOnModal: true);
+
+    /// <summary>
+    /// Queue main-thread work that waits patiently for any active command or
+    /// modal dialog to finish rather than being dropped by the modal watchdog.
+    /// Used when an off-thread build finishes and needs to load modules or
+    /// reopen drawings once CAD is back in application context.
+    /// </summary>
+    public Task<T> InvokeWhenIdleAsync<T>(Func<T> work, CancellationToken ct)
+        => EnqueueAsync(work, ct, dropOnModal: false);
+
+    public Task InvokeWhenIdleAsync(Action work, CancellationToken ct)
+        => EnqueueAsync<object?>(() => { work(); return null; }, ct, dropOnModal: false);
+
+    private Task<T> EnqueueAsync<T>(Func<T> work, CancellationToken ct, bool dropOnModal)
     {
         var tcs = new TaskCompletionSource<T>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -160,7 +177,7 @@ public sealed class AcadMainThreadDispatcher : IAcadMainThreadDispatcher, IDispo
         });
 
         ScheduleDrain();
-        StartModalWatchdog(tcs, state);
+        if (dropOnModal) StartModalWatchdog(tcs, state);
         return tcs.Task;
     }
 

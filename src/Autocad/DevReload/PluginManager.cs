@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 
 using Acad.Rpc.Core;
 #if BRICSCAD
@@ -87,6 +89,10 @@ namespace DevReload
         /// as <see cref="PluginRegistered"/>: the registry is the single source
         /// of truth, the UI follows it.</summary>
         public static event Action<string>? PluginStateChanged;
+
+        /// <summary>Live/recent off-thread operation status per plugin, projected
+        /// onto the .NET palette card's non-blocking spinner and hover tooltip.</summary>
+        internal static OperationTracker Activity { get; } = new();
 
         public static PluginRegistrationBuilder Register(string pluginName)
         {
@@ -287,6 +293,406 @@ namespace DevReload
             }
         }
 
+        // ── Off-thread (non-blocking) lifecycle ───────────────────────
+
+        private sealed record PluginBuildInputs(
+            string PluginName,
+            string ProjectFilePath,
+            string? ActiveWorktreePath,
+            string BuildConfiguration,
+            IReadOnlyList<string> MsBuildProperties);
+
+        private static PluginBuildInputs SnapshotBuildInputs(PluginRegistration reg) =>
+            new(
+                PluginName: reg.PluginName,
+                ProjectFilePath: reg.ProjectFilePath,
+                ActiveWorktreePath: reg.ActiveWorktreePath,
+                BuildConfiguration: reg.BuildConfiguration,
+                MsBuildProperties: reg.MsBuildProperties.ToList());
+
+        /// <summary>
+        /// Non-blocking .NET reload: compiles completely off CAD's main thread
+        /// while the card shows a spinner with live hover status, then marshals
+        /// only the fast ALC swap (<c>LoadCore</c>) back onto CAD's main thread.
+        /// A failed build leaves the previous plugin running untouched.
+        /// </summary>
+        public static async Task<PluginActionResult> DevReloadAsync(
+            string pluginName, CancellationToken ct = default)
+        {
+            if (!Activity.TryBegin(pluginName, "Reload", "Building...", out var op))
+                return new PluginActionResult(
+                    pluginName, false, 0, false,
+                    $"'{pluginName}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var token = linked.Token;
+            var timer = new PhaseTimer();
+
+            try
+            {
+                var inputs = await CadMainThread.RunWhenIdleAsync(() =>
+                    _plugins.TryGetValue(pluginName, out var reg)
+                        ? SnapshotBuildInputs(reg)
+                        : null, token).ConfigureAwait(false);
+
+                if (inputs == null)
+                {
+                    op.Complete(false, "not registered");
+                    return new PluginActionResult(pluginName, false, 0, false, "not registered");
+                }
+
+                // Build completely off-thread (stream-loaded DLLs never lock output files).
+                var swBuild = timer.StartPhase();
+                BuildResult build = await Task.Run(() =>
+                {
+                    string csprojPath = GitWorktreeService.ResolveActiveCsproj(
+                        inputs.ProjectFilePath, inputs.ActiveWorktreePath);
+                    return BuildService.BuildProject(
+                        csprojPath, inputs.BuildConfiguration, AcadBuild.Platform,
+                        progress: null,
+                        runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                        extraProperties: inputs.MsBuildProperties);
+                }, token).ConfigureAwait(false);
+                timer.Record("build", swBuild);
+
+                string? logPath = BuildService.WriteBuildLog(
+                    inputs.PluginName,
+                    build.Log,
+                    $".NET {inputs.PluginName} ({inputs.BuildConfiguration}|{AcadBuild.Platform}) — {(build.Success ? "SUCCEEDED" : "FAILED")} in {swBuild.Elapsed.TotalSeconds:0.0}s");
+
+                if (!build.Success || build.OutputPath == null)
+                {
+                    string headline = timer.Format($"build failed ({build.Errors} error(s))");
+                    op.Complete(false, FormatFailureTooltipSummary(headline, build.Log), logPath);
+                    DevReloadDiagnostics.Info($".NET {inputs.PluginName}: {headline}" + (logPath != null ? $" (log: {logPath})" : ""));
+                    return await CadMainThread.RunWhenIdleAsync(() =>
+                    {
+                        GetEditor()?.WriteMessage($"\n{inputs.PluginName}: {headline}");
+                        return _plugins.TryGetValue(pluginName, out var r)
+                            ? Result(r, success: false, headline, build)
+                            : new PluginActionResult(pluginName, false, 0, false, headline, build);
+                    }, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                // Swap ALC on CAD main thread once idle.
+                op.SetPhase("Waiting for CAD idle...");
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    if (!_plugins.TryGetValue(pluginName, out var reg))
+                        return new PluginActionResult(pluginName, false, 0, false, "unregistered while building", build);
+
+                    op.SetPhase("Loading...");
+                    var swLoad = timer.StartPhase();
+                    reg.DllPath = build.OutputPath;
+                    string? toolRefusal;
+                    try
+                    {
+                        toolRefusal = LoadCore(reg, build.OutputPath, NullReloadProgress.Instance);
+                    }
+                    catch (StalePluginException)
+                    {
+                        string msg = $"{pluginName}: IExtensionApplication version mismatch. Restart AutoCAD.";
+                        GetEditor()?.WriteMessage("\n" + msg);
+                        op.Complete(false, msg, logPath);
+                        return Result(reg, success: false, msg, build);
+                    }
+                    timer.Record("load", swLoad);
+
+                    string verb = timer.Format("dev-reloaded");
+                    var res = Loaded(reg, toolRefusal, verb, build, NullReloadProgress.Instance, GetEditor());
+                    op.Complete(res.Success, res.Message, logPath);
+                    DevReloadDiagnostics.Info($".NET {reg.PluginName}: {res.Message}" + (logPath != null ? $" (log: {logPath})" : ""));
+                    return res;
+                }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                op.Complete(false, "cancelled");
+                return new PluginActionResult(pluginName, false, 0, false, "cancelled");
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"{pluginName}: dev-reload", ex);
+                op.Complete(false, $"{ex.GetType().Name}: {ex.Message}");
+                CadMainThread.PostEditorMessage($"\n{pluginName}: dev-reload error: {ex.Message}");
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                    _plugins.TryGetValue(pluginName, out var r)
+                        ? Result(r, success: false, $"dev-reload error: {ex.GetType().Name}: {ex.Message}")
+                        : new PluginActionResult(pluginName, false, 0, false, $"dev-reload error: {ex.Message}"),
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        /// <summary>Non-blocking .NET BuildOnly: compiles completely off-thread.</summary>
+        public static async Task<PluginActionResult> BuildOnlyAsync(
+            string pluginName, CancellationToken ct = default)
+        {
+            if (!Activity.TryBegin(pluginName, "Build", "Building...", out var op))
+                return new PluginActionResult(
+                    pluginName, false, 0, false,
+                    $"'{pluginName}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var token = linked.Token;
+            var timer = new PhaseTimer();
+
+            try
+            {
+                var inputs = await CadMainThread.RunWhenIdleAsync(() =>
+                    _plugins.TryGetValue(pluginName, out var reg)
+                        ? SnapshotBuildInputs(reg)
+                        : null, token).ConfigureAwait(false);
+
+                if (inputs == null)
+                {
+                    op.Complete(false, "not registered");
+                    return new PluginActionResult(pluginName, false, 0, false, "not registered");
+                }
+
+                var swBuild = timer.StartPhase();
+                BuildResult build = await Task.Run(() =>
+                {
+                    string csprojPath = GitWorktreeService.ResolveActiveCsproj(
+                        inputs.ProjectFilePath, inputs.ActiveWorktreePath);
+                    return BuildService.BuildProject(
+                        csprojPath, inputs.BuildConfiguration, AcadBuild.Platform,
+                        progress: null,
+                        runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                        extraProperties: inputs.MsBuildProperties);
+                }, token).ConfigureAwait(false);
+                timer.Record("build", swBuild);
+
+                string? logPath = BuildService.WriteBuildLog(
+                    inputs.PluginName,
+                    build.Log,
+                    $".NET {inputs.PluginName} build-only ({inputs.BuildConfiguration}|{AcadBuild.Platform}) — {(build.Success ? "SUCCEEDED" : "FAILED")} in {swBuild.Elapsed.TotalSeconds:0.0}s");
+
+                if (!build.Success || build.OutputPath == null)
+                {
+                    string headline = timer.Format($"build failed ({build.Errors} error(s))");
+                    op.Complete(false, FormatFailureTooltipSummary(headline, build.Log), logPath);
+                    CadMainThread.PostEditorMessage($"\n{inputs.PluginName}: {headline}");
+                    return await CadMainThread.RunWhenIdleAsync(() =>
+                        _plugins.TryGetValue(pluginName, out var r)
+                            ? Result(r, success: false, headline, build)
+                            : new PluginActionResult(pluginName, false, 0, false, headline, build),
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+
+                string summary = timer.Format("built (not loaded)");
+                op.Complete(true, summary, logPath);
+                DevReloadDiagnostics.Info($".NET {inputs.PluginName}: {summary}" + (logPath != null ? $" (log: {logPath})" : ""));
+                return await CadMainThread.RunWhenIdleAsync(() =>
+                {
+                    GetEditor()?.WriteMessage($"\n{inputs.PluginName}: {summary}.");
+                    if (!_plugins.TryGetValue(pluginName, out var r))
+                        return new PluginActionResult(pluginName, true, 0, false, summary, build);
+                    r.DllPath = build.OutputPath;
+                    return Result(r, success: true, summary, build);
+                }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                op.Complete(false, "cancelled");
+                return new PluginActionResult(pluginName, false, 0, false, "cancelled");
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"{pluginName}: build", ex);
+                op.Complete(false, $"{ex.GetType().Name}: {ex.Message}");
+                return new PluginActionResult(pluginName, false, 0, false,
+                    $"build error: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        /// <summary>Non-blocking .NET Load: resolves TargetPath and builds missing/stale
+        /// DLLs off-thread, then loads on CAD's main thread.</summary>
+        public static async Task<PluginActionResult> LoadAsync(
+            string pluginName, CancellationToken ct = default)
+        {
+            if (!Activity.TryBegin(pluginName, "Load", "Resolving output...", out var op))
+                return new PluginActionResult(
+                    pluginName, false, 0, false,
+                    $"'{pluginName}' already has an operation in progress.");
+
+            using var linked = CadMainThread.LinkShutdown(ct);
+            var token = linked.Token;
+            var timer = new PhaseTimer();
+
+            try
+            {
+                var init = await CadMainThread.RunWhenIdleAsync<(PluginBuildInputs? Inputs, PluginActionResult? EarlyResult)>(() =>
+                {
+                    if (!_plugins.TryGetValue(pluginName, out var reg))
+                        return (null, new PluginActionResult(pluginName, false, 0, false, "not registered"));
+                    if (reg.Host.IsLoaded)
+                    {
+                        GetEditor()?.WriteMessage($"\n{pluginName} is already loaded.");
+                        return (null, Result(reg, success: true, "already loaded"));
+                    }
+                    return (SnapshotBuildInputs(reg), null);
+                }, token).ConfigureAwait(false);
+
+                if (init.EarlyResult != null || init.Inputs == null)
+                {
+                    var early = init.EarlyResult ?? new PluginActionResult(pluginName, false, 0, false, "not registered");
+                    op.Complete(early.Success, early.Message);
+                    return early;
+                }
+
+                var inputs = init.Inputs;
+                var swPre = timer.StartPhase();
+                string? dllPath = await Task.Run(() =>
+                    BuildService.ResolveTargetPath(
+                        inputs.ProjectFilePath, inputs.ActiveWorktreePath,
+                        inputs.BuildConfiguration, AcadBuild.Platform,
+                        extraProperties: inputs.MsBuildProperties), token).ConfigureAwait(false);
+                timer.Record("preflight", swPre);
+
+                if (dllPath == null)
+                {
+                    string why =
+                        $"could not resolve the output path for {pluginName} " +
+                        $"({inputs.BuildConfiguration}" +
+                        (string.IsNullOrEmpty(inputs.ActiveWorktreePath)
+                            ? ""
+                            : $", worktree {inputs.ActiveWorktreePath}") +
+                        "). Restore/build the project once and try again.";
+                    op.Complete(false, why);
+                    return new PluginActionResult(pluginName, false, 0, false, why);
+                }
+
+                BuildResult? build = null;
+                string? logPath = null;
+                if (!File.Exists(dllPath))
+                {
+                    op.SetPhase("Building missing DLL...");
+                    var swBuild = timer.StartPhase();
+                    build = await Task.Run(() =>
+                    {
+                        string csprojPath = GitWorktreeService.ResolveActiveCsproj(
+                            inputs.ProjectFilePath, inputs.ActiveWorktreePath);
+                        return BuildService.BuildProject(
+                            csprojPath, inputs.BuildConfiguration, AcadBuild.Platform,
+                            progress: null,
+                            runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                            extraProperties: inputs.MsBuildProperties,
+                            preResolvedTargetPath: dllPath);
+                    }, token).ConfigureAwait(false);
+                    timer.Record("build", swBuild);
+
+                    logPath = BuildService.WriteBuildLog(inputs.PluginName, build.Log);
+                    if (!build.Success || build.OutputPath == null)
+                    {
+                        string headline = timer.Format($"build failed ({build.Errors} error(s))");
+                        op.Complete(false, FormatFailureTooltipSummary(headline, build.Log), logPath);
+                        return new PluginActionResult(pluginName, false, 0, false, headline, build);
+                    }
+                    dllPath = build.OutputPath;
+                }
+
+                async Task<(PluginActionResult? Res, bool Stale)> TryLoadOnMainThread(string path)
+                {
+                    op.SetPhase("Waiting for CAD idle...");
+                    return await CadMainThread.RunWhenIdleAsync<(PluginActionResult?, bool)>(() =>
+                    {
+                        if (!_plugins.TryGetValue(pluginName, out var reg))
+                            return (new PluginActionResult(pluginName, false, 0, false, "unregistered while loading", build), false);
+                        op.SetPhase("Loading...");
+                        var swLoad = timer.StartPhase();
+                        reg.DllPath = path;
+                        try
+                        {
+                            string? toolRefusal = LoadCore(reg, path, NullReloadProgress.Instance);
+                            timer.Record("load", swLoad);
+                            string verb = timer.Format("loaded");
+                            var res = Loaded(reg, toolRefusal, verb, build, NullReloadProgress.Instance, GetEditor());
+                            op.Complete(res.Success, res.Message, logPath);
+                            return (res, false);
+                        }
+                        catch (StalePluginException)
+                        {
+                            return (null, true);
+                        }
+                    }, CancellationToken.None).ConfigureAwait(false);
+                }
+
+                var attempt = await TryLoadOnMainThread(dllPath).ConfigureAwait(false);
+                if (attempt.Stale)
+                {
+                    op.SetPhase("Stale plugin — rebuilding...");
+                    var swBuild = timer.StartPhase();
+                    build = await Task.Run(() =>
+                    {
+                        string csprojPath = GitWorktreeService.ResolveActiveCsproj(
+                            inputs.ProjectFilePath, inputs.ActiveWorktreePath);
+                        return BuildService.BuildProject(
+                            csprojPath, inputs.BuildConfiguration, AcadBuild.Platform,
+                            progress: null,
+                            runner: new StreamingBuildProcessRunner(op.AddLine, token),
+                            extraProperties: inputs.MsBuildProperties,
+                            preResolvedTargetPath: dllPath);
+                    }, token).ConfigureAwait(false);
+                    timer.Record("build", swBuild);
+                    logPath = BuildService.WriteBuildLog(inputs.PluginName, build.Log);
+
+                    if (!build.Success || build.OutputPath == null)
+                    {
+                        string headline = timer.Format($"rebuild failed ({build.Errors} error(s))");
+                        op.Complete(false, FormatFailureTooltipSummary(headline, build.Log), logPath);
+                        return new PluginActionResult(pluginName, false, 0, false, headline, build);
+                    }
+                    attempt = await TryLoadOnMainThread(build.OutputPath).ConfigureAwait(false);
+                }
+
+                return attempt.Res ?? new PluginActionResult(pluginName, false, 0, false, "load failed", build);
+            }
+            catch (OperationCanceledException)
+            {
+                op.Complete(false, "cancelled");
+                return new PluginActionResult(pluginName, false, 0, false, "cancelled");
+            }
+            catch (Exception ex)
+            {
+                DevReloadDiagnostics.Report($"{pluginName}: load", ex);
+                op.Complete(false, $"{ex.GetType().Name}: {ex.Message}");
+                return new PluginActionResult(pluginName, false, 0, false,
+                    $"load error: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                op.Dispose();
+            }
+        }
+
+        private static string FormatFailureTooltipSummary(string headline, string? log)
+        {
+            if (string.IsNullOrWhiteSpace(log)) return headline;
+            var errLines = log.Split('\n')
+                .Where(BuildService.IsErrorLine)
+                .Select(OperationTracker.TidyBuildLine)
+                .Where(l => l.Length > 0)
+                .Take(4)
+                .ToList();
+            return errLines.Count == 0
+                ? headline
+                : headline + "\n" + string.Join("\n", errLines.Select(l => "  " + l));
+        }
+
+        private static void FireAndForget(Task task, string context)
+        {
+            _ = task.ContinueWith(
+                t => DevReloadDiagnostics.Report(context, t.Exception!.GetBaseException()),
+                TaskContinuationOptions.OnlyOnFaulted);
+        }
         public static PluginActionResult Unload(
             string pluginName, IReloadProgress? progress = null)
         {
@@ -496,8 +902,8 @@ namespace DevReload
                 reg.LoaderCommands.Add((group, cmdName, cb));
             }
 
-            Register("LOAD", () => Load(name));
-            Register("DEV", () => DevReload(name));
+            Register("LOAD", () => FireAndForget(LoadAsync(name), $"{name}: LOAD"));
+            Register("DEV", () => FireAndForget(DevReloadAsync(name), $"{name}: DEV"));
             Register("UNLOAD", () => Unload(name));
         }
 

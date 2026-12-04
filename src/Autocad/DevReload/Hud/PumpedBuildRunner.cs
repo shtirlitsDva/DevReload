@@ -78,7 +78,7 @@ namespace DevReload.Hud
                     line = q.Dequeue();
                 }
                 onLine(line);           // the full build log, verbatim
-                _progress.Line(Tidy(line));
+                _progress.LineBuffered(Tidy(line));
             }
         }
 

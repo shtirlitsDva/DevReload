@@ -1,6 +1,8 @@
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 
 using Acad.Rpc.Core;
 
@@ -21,17 +23,19 @@ namespace DevReload.Rpc
     {
         // ── Lifecycle ────────────────────────────────────────────────
 
-        [AcadRpcTool(Effect = ToolEffect.Destructive), RunOnAcadMainThread,
-         Description("Build the plugin from source and load (or reload) it into a fresh isolated ALC. Equivalent to clicking 'Reload' in the palette. If the build fails, the response carries the full build log under 'build'.")]
-        public static PluginActionResult Reload(
-            [Description("Registered plugin name as in plugins.json (e.g. \"MyPlugin\")")] string name) =>
-            PluginManager.DevReload(name);
+        [AcadRpcTool(Effect = ToolEffect.Destructive),
+         Description("Build the plugin off-thread from source and load (or reload) it into a fresh isolated ALC on CAD's main thread. Equivalent to clicking 'Reload' in the palette. If the build fails, the old plugin keeps running and the response carries the full build log under 'build'.")]
+        public static Task<PluginActionResult> Reload(
+            [Description("Registered plugin name as in plugins.json (e.g. \"MyPlugin\")")] string name,
+            CancellationToken ct = default) =>
+            PluginManager.DevReloadAsync(name, ct);
 
-        [AcadRpcTool(Effect = ToolEffect.Additive, Idempotent = true), RunOnAcadMainThread,
-         Description("Load a registered plugin if not already loaded. If a build is triggered (missing DLL) the full build log is returned under 'build'.")]
-        public static PluginActionResult LoadPlugin(
-            [Description("Registered plugin name")] string name) =>
-            PluginManager.Load(name);
+        [AcadRpcTool(Effect = ToolEffect.Additive, Idempotent = true),
+         Description("Load a registered plugin if not already loaded. If a build is triggered (missing DLL) it runs off-thread and the full build log is returned under 'build'.")]
+        public static Task<PluginActionResult> LoadPlugin(
+            [Description("Registered plugin name")] string name,
+            CancellationToken ct = default) =>
+            PluginManager.LoadAsync(name, ct);
 
         [AcadRpcTool(Effect = ToolEffect.Destructive, Idempotent = true), RunOnAcadMainThread,
          Description("Unload a loaded plugin (tear down its isolated ALC). No-op if not loaded.")]
